@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, Fragment } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { sortServidores, normalizeDispensaInformacoesItem } from "../utils/sortServidores";
 import { obterComponenteCurricularPorExtenso } from "../utils/componentesCurricularesLookup";
+import { sanitizeCampo05ClientText, sanitizeGuiaDataCampo05, recalculateServidorFromCampo05Edit } from "../utils/campo05Sanitizer";
 
 const cn = (...args: any[]) => args.filter(Boolean).join(" ");
 
@@ -920,13 +921,7 @@ function DocumentLifecycleProgressBar({ status, signed }: ProgressBarProps) {
 }
 
 export const cleanInformacoes = (txt?: string): string => {
-  if (!txt) return "";
-  return txt
-    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]\n", "")
-    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]", "")
-    .replace(/\bTURNO\s*(\d+)\s*(?:horas?|h)\b/gi, "TURNO $1")
-    .replace(/\bTURNO\s*(\d+)\s*Horas\b/g, "TURNO $1")
-    .trim();
+  return sanitizeCampo05ClientText(txt);
 };
 
 export interface ServidorQiInfo {
@@ -964,22 +959,33 @@ export function formatarInformacoesServidor(servidor: any): {
     };
   }
 
-  const rawInfo = String(servidor.informacoes || servidor.informacoes_adicionais || "").toUpperCase();
+  const cleanRawInfo = sanitizeCampo05ClientText(servidor.informacoes || servidor.informacoes_adicionais || "");
+  const firstLineUpper = (cleanRawInfo.split("\n")[0] || "").toUpperCase();
+  const rawInfo = cleanRawInfo.toUpperCase();
   const rawMotivo = String(servidor.motivo_codigo || servidor.motivo_campo5 || servidor.motivo || "").toUpperCase();
 
-  const isDispensa = 
+  const isContratoHeader = /^QI\s+DE\s+CONTRATA[ÇC][ÃA]O\b|^QI\s+DE\s+CONTRATACAO\b/.test(firstLineUpper);
+  const isDispensa = !isContratoHeader && (
     servidor.motivo_codigo === 2 || 
     servidor.motivo_codigo === "2" ||
     servidor.is_dispensa === true ||
     rawMotivo.includes("DISPENSA") ||
     rawMotivo.includes("RESCISÃO") ||
     rawMotivo.includes("RESCISAO") ||
-    rawInfo.includes("DISPENSA EM") ||
-    rawInfo.includes("QI DE DISPENSA") ||
-    servidor.tipo_documento === "QI_DISPENSA";
+    firstLineUpper.includes("DISPENSA EM") ||
+    firstLineUpper.includes("QI DE DISPENSA") ||
+    servidor.tipo_documento === "QI_DISPENSA"
+  );
 
-  const dataInicioReal = servidor.periodo_inicio || servidor.campo17_periodo?.data_inicio || servidor.data_inicio || "";
-  const dataTerminoReal = servidor.periodo_fim || servidor.campo17_periodo?.data_termino || servidor.data_termino || "";
+  let dataInicioReal = servidor.periodo_inicio || servidor.campo17_periodo?.data_inicio || servidor.data_inicio || "";
+  let dataTerminoReal = servidor.periodo_fim || servidor.campo17_periodo?.data_termino || servidor.data_termino || "";
+  if (!isDispensa && (!dataInicioReal || !dataTerminoReal)) {
+    const rangeMatch = cleanRawInfo.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/);
+    if (rangeMatch) {
+      if (!dataInicioReal) dataInicioReal = rangeMatch[1];
+      if (!dataTerminoReal) dataTerminoReal = rangeMatch[2];
+    }
+  }
   let dataDispensaReal = servidor.data_dispensa || servidor.data_desligamento || dataInicioReal || dataTerminoReal || "";
 
   if (!dataDispensaReal) {
@@ -1329,10 +1335,13 @@ export function GuiaDeQiDocument({
   const [actionError, setActionError] = useState("");
   const [actionSuccess, setActionSuccess] = useState("");
 
-  const [currentData, setCurrentData] = useState<GuiaDeQiData>(() => ({
-    ...data,
-    servidores: sortServidores(data?.servidores || [], data)
-  }));
+  const [currentData, setCurrentData] = useState<GuiaDeQiData>(() => {
+    const sanitized = sanitizeGuiaDataCampo05(data || {});
+    return {
+      ...sanitized.data,
+      servidores: sortServidores(sanitized.data?.servidores || [], sanitized.data)
+    };
+  });
   const [signingEmissor, setSigningEmissor] = useState(false);
   const [emissorVisualCheck, setEmissorVisualCheck] = useState(false);
   const [savingData, setSavingData] = useState(false);
@@ -1684,9 +1693,10 @@ export function GuiaDeQiDocument({
 
   useEffect(() => {
     if (uploadId !== lastUploadId) {
+      const sanitized = sanitizeGuiaDataCampo05(data || {});
       setCurrentData({
-        ...data,
-        servidores: sortServidores(data?.servidores || [], data)
+        ...sanitized.data,
+        servidores: sortServidores(sanitized.data?.servidores || [], sanitized.data)
       });
       setLastUploadId(uploadId);
       setSelectedServers([]);
@@ -1896,6 +1906,8 @@ export function GuiaDeQiDocument({
         simbolo: value,
         campo12_simbolo: value
       };
+    } else if (field === "informacoes" || field === "informacoes_adicionais") {
+      newServidores[servIdx] = recalculateServidorFromCampo05Edit(newServidores[servIdx], String(value ?? ""));
     } else {
       newServidores[servIdx] = { ...newServidores[servIdx], [field]: value };
     }

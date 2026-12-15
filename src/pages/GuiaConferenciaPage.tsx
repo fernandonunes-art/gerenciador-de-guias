@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { GuiaDeQiDocument } from "../components/GuiaDeQiDocument";
+import { sanitizeGuiaDataCampo05 } from "../utils/campo05Sanitizer";
 
 export function GuiaConferenciaPage() {
   const { id } = useParams<{ id: string }>();
@@ -95,8 +96,14 @@ export function GuiaConferenciaPage() {
               const parsed = typeof data.extracted_data === "string" 
                 ? JSON.parse(data.extracted_data) 
                 : data.extracted_data;
-              setGuiaData(parsed);
-              if (parsed.signature_emissor?.signed) {
+              const sanitizedResult = sanitizeGuiaDataCampo05(parsed);
+              setGuiaData(sanitizedResult.data);
+              if (sanitizedResult.complianceIssues.length > 0) {
+                setActionError(
+                  `Atenção (Campo 05): ${sanitizedResult.complianceIssues.length} registro(s) requerem conferência de motivo ou vigência antes da tramitação.`
+                );
+              }
+              if (sanitizedResult.data?.signature_emissor?.signed) {
                 setIsConformityChecked(true);
               }
             } catch (e) {
@@ -139,6 +146,15 @@ export function GuiaConferenciaPage() {
   const handleAssinarETramitar = async () => {
     if (!isConformityChecked) {
       setActionError("Você precisa declarar conformidade e confirmar a revisão visual antes de assinar.");
+      return;
+    }
+
+    const sanitizedCheck = sanitizeGuiaDataCampo05(guiaData);
+    if (sanitizedCheck.complianceIssues.length > 0) {
+      const firstIssue = sanitizedCheck.complianceIssues[0];
+      setActionError(
+        `Bloqueio de Conformidade (Campo 05 - ${firstIssue.nome}): ${firstIssue.issues[0]}`
+      );
       return;
     }
 

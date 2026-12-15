@@ -273,6 +273,510 @@ export function extrairCampo12DadosCargo(lines: string[], pageText: string): Cam
   };
 }
 
+export function sanitizeCampo05RawText(text: string): string {
+  if (!text) return "";
+  let cleaned = String(text).replace(/\r\n?/g, "\n");
+
+  // 1. Repair OCR/PDF-truncated status closing parentheses like "(ProcessadolQI", "(Processado|", "(Processado1"
+  cleaned = cleaned.replace(
+    /\(\s*(PROCESSAD[OA]|DEVOLVID[OA]|MANUAL)\s*[|lI1\]\}]+(?=\s|$|[A-ZÀ-Ÿ0-9])/gi,
+    (_m, statusWord) => `(${String(statusWord).toUpperCase()})\n`
+  );
+
+  // 2. Repair status tag missing closing parenthesis at end of line before newline/EOF
+  cleaned = cleaned.replace(
+    /\(\s*(PROCESSAD[OA]|DEVOLVID[OA]|MANUAL)\s*(?=\n|$)/gi,
+    (_m, statusWord) => `(${String(statusWord).toUpperCase()})`
+  );
+
+  // 3. Separate glued closing paren followed directly by next token or header
+  cleaned = cleaned.replace(/\)\s*\(/g, ")\n(");
+  cleaned = cleaned.replace(
+    /\(\s*(PROCESSAD[OA]|DEVOLVID[OA]|MANUAL)\s*\)\s*(?=(?:QI\s+DE\b|Dispensa\s+em\b|MASP\b|EM\s+SUBST|NAT\.?\s*\d|\d{6,8}-\d\b|SECRETARIA\b|QUADRO\s+INFORMATIVO\b))/gi,
+    (_m, statusWord) => `(${String(statusWord).toUpperCase()})\n`
+  );
+
+  // 4. Separate inline glued QI / Dispensa / EM SUBST headers on the same line
+  cleaned = cleaned.replace(
+    /([^\n])\s+(?=(?:QI\s+DE\s+(?:CONTRATA[ÇC][ÃA]O|DISPENSA)|Dispensa\s+em\s+\d{2}\/\d{2}\/\d{4}))/gi,
+    "$1\n"
+  );
+  cleaned = cleaned.replace(
+    /([^\n])\s+(?=EM\s+SUBST\.?\s+MASP\b)/gi,
+    "$1\n"
+  );
+
+  // 5. Normalize casing of (Processado)/(Processada) status tags
+  cleaned = cleaned.replace(
+    /\(\s*(PROCESSAD[OA])\s*\)/gi,
+    (_m, statusWord) => `(${String(statusWord).toUpperCase()})`
+  );
+
+  return cleaned;
+}
+
+export function sanitizeCampo05Informacoes(rawInfo: string): string {
+  if (!rawInfo) return "";
+  let cleaned = sanitizeCampo05RawText(rawInfo)
+    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]\n", "")
+    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]", "")
+    .replace(/\bTURNO\s*(\d+)\s*(?:horas?|h)\b/gi, "TURNO $1");
+
+  const lines = cleaned
+    .split("\n")
+    .map(l => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) return "";
+
+  const isBlockStartHeader = (line: string): boolean => {
+    const u = line.toUpperCase();
+    return (
+      /^QI\s+DE\s+(?:CONTRATA[ÇC][ÃA]O|CONTRATACAO|DISPENSA)\b/.test(u) ||
+      /^DISPENSA\s+EM\s+\d{2}\/\d{2}\/\d{4}\b/.test(u)
+    );
+  };
+
+  const kept: string[] = [];
+  let sawPrimaryHeader = false;
+
+  for (const line of lines) {
+    if (isBlockStartHeader(line)) {
+      if (sawPrimaryHeader) {
+        // Stop before a leaked second server's Campo 05 header
+        break;
+      }
+      sawPrimaryHeader = true;
+    }
+    kept.push(line);
+  }
+
+  return kept.join("\n").trim();
+}
+
+export interface ParsedEmSubst {
+  masp: string;
+  adm: string;
+  nome?: string;
+  motivo_afastamento?: string;
+  formatted: string;
+}
+
+export function parseEmSubstLine(line: string): ParsedEmSubst | null {
+  if (!line) return null;
+  const trimmed = line.trim();
+  if (!/^EM\s+SUBST\b/i.test(trimmed)) return null;
+
+  const match = trimmed.match(
+    /^EM\s+SUBST\.?\s*MASP\s+([0-9.\-\/]+)(?:\s*,?\s*ADM\.?\s*(\d{1,2}))?(?:\s*[-–—]\s*(.+))?$/i
+  );
+  if (!match) return null;
+
+  const rawDigits = match[1].replace(/\D/g, "");
+  const masp =
+    rawDigits.length === 7
+      ? `${rawDigits.slice(0, 6)}-${rawDigits.slice(6)}`
+      : rawDigits.length === 8
+      ? `${rawDigits.slice(0, 7)}-${rawDigits.slice(7)}`
+      : match[1].trim();
+  const adm = (match[2] || "01").padStart(2, "0");
+  const tail = (match[3] || "").trim();
+
+  let motivo_afastamento: string | undefined;
+  let nome: string | undefined;
+  if (tail) {
+    const tailParts = tail.split(/\s*[–—-]\s*/).map(p => p.trim()).filter(Boolean);
+    if (tailParts.length >= 2) {
+      motivo_afastamento = tailParts[0].toUpperCase();
+      nome = tailParts.slice(1).join(" - ").toUpperCase();
+    } else {
+      nome = tailParts[0].toUpperCase();
+    }
+  }
+
+  let formatted = `EM SUBST. MASP ${masp}, ADM ${adm}`;
+  if (motivo_afastamento && nome) {
+    formatted += ` - ${motivo_afastamento} - ${nome}`;
+  } else if (nome) {
+    formatted += ` - ${nome}`;
+  } else if (motivo_afastamento) {
+    formatted += ` - ${motivo_afastamento}`;
+  }
+
+  return {
+    masp,
+    adm,
+    nome,
+    motivo_afastamento,
+    formatted
+  };
+}
+
+export interface Campo05Block {
+  raw_block: string;
+  motivo_codigo: 1 | 2 | 3 | null;
+  is_dispensa: boolean;
+  taxacao: string;
+  periodo_inicio: string;
+  periodo_fim: string;
+  grupo_codigo: string;
+  natureza_codigo: string;
+  carga_lines: string[];
+  linhas_atribuicao: any[];
+  substituido: ParsedEmSubst | null;
+  informacoes: string;
+}
+
+export function parseCampo05InformacoesBlock(blockText: string): Campo05Block {
+  const sanitized = sanitizeCampo05Informacoes(blockText);
+  const lines = sanitized.split("\n").map(l => l.trim()).filter(Boolean);
+  const headerLine = lines[0] || "";
+  const headerUpper = headerLine.toUpperCase();
+
+  let motivo_codigo: 1 | 2 | 3 | null = null;
+  let is_dispensa = false;
+  let taxacao = "PROCESSADO";
+  let periodo_inicio = "";
+  let periodo_fim = "";
+  let grupo_codigo = "10";
+  let natureza_codigo = "102";
+  const carga_lines: string[] = [];
+  const linhas_atribuicao: any[] = [];
+  let substituido: ParsedEmSubst | null = null;
+
+  // Taxação token inside header
+  const taxMatch = headerLine.match(/\(\s*(PROCESSAD[OA]|DEVOLVID[OA]|MANUAL)\s*\)/i);
+  if (taxMatch) {
+    taxacao = taxMatch[1].toUpperCase();
+  }
+
+  // Classify Motivo 1 vs Motivo 2 strictly from block header
+  if (/^(?:QI\s+DE\s+DISPENSA|DISPENSA\s+EM\b|RESCIS[ÃA]O\b)/i.test(headerUpper)) {
+    motivo_codigo = 2;
+    is_dispensa = true;
+    const dtMatch = headerLine.match(/(\d{2}\/\d{2}\/\d{4})/);
+    if (dtMatch) periodo_inicio = dtMatch[1];
+    const natMatch = headerLine.match(/NAT\.?\s*\(?\s*(\d{1,3})\s*[-–\/]\s*(\d{1,3})\s*\)?/i);
+    if (natMatch) {
+      grupo_codigo = natMatch[1];
+      natureza_codigo = natMatch[2];
+    }
+  } else if (/^QI\s+DE\s+CONTRATA[ÇC][ÃA]O\b/i.test(headerUpper) || /^QI\s+DE\s+CONTRATACAO\b/i.test(headerUpper)) {
+    motivo_codigo = 1;
+    is_dispensa = false;
+    const rangeMatch = headerLine.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/);
+    if (rangeMatch) {
+      periodo_inicio = rangeMatch[1];
+      periodo_fim = rangeMatch[2];
+    } else {
+      const singleDt = headerLine.match(/(\d{2}\/\d{2}\/\d{4})/);
+      if (singleDt) {
+        periodo_inicio = singleDt[1];
+        periodo_fim = singleDt[1];
+      }
+    }
+  }
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const sub = parseEmSubstLine(line);
+    if (sub) {
+      if (!substituido) substituido = sub;
+      continue;
+    }
+
+    if (/^NAT\.?/i.test(line) || /TIPO\s*\d/i.test(line)) {
+      const cleanCarga = line.replace(/\bTURNO\s*(\d+)\s*(?:horas?|h)\b/gi, "TURNO $1").trim();
+      carga_lines.push(cleanCarga);
+      const natMatch = line.match(/NAT\.?\s*(\d{1,3})[-–\s]+(\d{1,3})/i);
+      const tipoMatch = line.match(/TIPO\s*(\d+)/i);
+      const nivelMatch = line.match(/(?:NÍVEL|NIVEL)\s*(\d+)/i);
+      const modalMatch = line.match(/MODAL(?:IDADE)?\s*(\d+)/i);
+      const turnoMatch = line.match(/TURNO\s*(\d+)/i);
+      const rbMatch = line.match(/(?:RB|AEC|AULAS?)\s*(\d+)/i);
+
+      const grp = natMatch ? natMatch[1] : grupo_codigo;
+      const nat = natMatch ? natMatch[2] : natureza_codigo;
+      if (natMatch && linhas_atribuicao.length === 0) {
+        grupo_codigo = grp;
+        natureza_codigo = nat;
+      }
+
+      linhas_atribuicao.push({
+        linha_index: linhas_atribuicao.length + 1,
+        grupo_codigo: grp,
+        natureza_codigo: nat,
+        data_inicio: periodo_inicio,
+        data_termino: periodo_fim,
+        campo16_grupo_natureza: { grupo_codigo: grp, natureza_codigo: nat },
+        campo17_periodo: { data_inicio: periodo_inicio, data_termino: periodo_fim },
+        campo18_carga_horaria: {
+          tipo: tipoMatch ? tipoMatch[1] : "30",
+          nivel: nivelMatch ? nivelMatch[1] : "03",
+          modalidade: modalMatch ? modalMatch[1] : "01",
+          materia: "Regência de Turma",
+          aulas: rbMatch ? Number(rbMatch[1]) : 15,
+          turno: turnoMatch ? turnoMatch[1] : "15"
+        }
+      });
+    }
+  }
+
+  let informacoes = sanitized;
+  if (is_dispensa) {
+    informacoes = `Dispensa em ${periodo_inicio || "DD/MM/AAAA"} Nat. (${grupo_codigo}-${natureza_codigo})`;
+  } else if (motivo_codigo === 1) {
+    const outLines: string[] = [
+      `QI DE CONTRATAÇÃO DE ${periodo_inicio || "DD/MM/AAAA"} A ${periodo_fim || periodo_inicio || "DD/MM/AAAA"} (${taxacao})`
+    ];
+    outLines.push(...carga_lines);
+    if (substituido) {
+      outLines.push(substituido.formatted);
+    }
+    informacoes = outLines.join("\n");
+  }
+
+  return {
+    raw_block: sanitized,
+    motivo_codigo,
+    is_dispensa,
+    taxacao,
+    periodo_inicio,
+    periodo_fim,
+    grupo_codigo,
+    natureza_codigo,
+    carga_lines,
+    linhas_atribuicao,
+    substituido,
+    informacoes
+  };
+}
+
+export function extrairBlocosCampo05(rawText: string): Campo05Block[] {
+  if (!rawText) return [];
+  const sanitized = sanitizeCampo05RawText(rawText);
+  const lines = sanitized.split("\n").map(l => l.trim()).filter(Boolean);
+
+  const isHeaderStart = (line: string): boolean => {
+    const u = line.toUpperCase();
+    return (
+      /^QI\s+DE\s+(?:CONTRATA[ÇC][ÃA]O|CONTRATACAO|DISPENSA)\b/.test(u) ||
+      /^DISPENSA\s+EM\s+\d{2}\/\d{2}\/\d{4}\b/.test(u)
+    );
+  };
+
+  const isFooterOrNoise = (line: string): boolean => {
+    const u = line.toUpperCase();
+    return (
+      u.startsWith("SECRETARIA DE ESTADO") ||
+      u.startsWith("QUADRO INFORMATIVO") ||
+      u.startsWith("IMPRESSO EM") ||
+      u.startsWith("PÁGINA") ||
+      u.startsWith("PAGINA") ||
+      u.startsWith("DIRETORIA ADMINISTRATIVA") ||
+      u.startsWith("ASSINATURA")
+    );
+  };
+
+  const rawBlocks: string[] = [];
+  let currentLines: string[] = [];
+
+  for (const line of lines) {
+    if (isHeaderStart(line)) {
+      if (currentLines.length > 0) {
+        rawBlocks.push(currentLines.join("\n"));
+      }
+      currentLines = [line];
+    } else if (currentLines.length > 0) {
+      if (isFooterOrNoise(line)) {
+        rawBlocks.push(currentLines.join("\n"));
+        currentLines = [];
+        continue;
+      }
+      const isBelongingDetail =
+        /^NAT\.?/i.test(line) ||
+        /TIPO\s*\d/i.test(line) ||
+        /^EM\s+SUBST\b/i.test(line) ||
+        /^CAMPO\s*(?:16|17|18|19)\b/i.test(line);
+
+      if (isBelongingDetail) {
+        currentLines.push(line);
+      } else {
+        // Encountered non-HR text (e.g., next server row); close current block cleanly
+        rawBlocks.push(currentLines.join("\n"));
+        currentLines = [];
+      }
+    }
+  }
+
+  if (currentLines.length > 0) {
+    rawBlocks.push(currentLines.join("\n"));
+  }
+
+  return rawBlocks.map(parseCampo05InformacoesBlock);
+}
+
+interface DetectedServerHeader {
+  nome: string;
+  masp: string;
+  cleanMaspDigits: string;
+  adm: string;
+  cargo?: string;
+  cod_sit_ex?: string;
+  cod_sit_af?: string;
+}
+
+function normalizeMaspDisplay(rawDigits: string, fallback: string): string {
+  if (rawDigits.length === 7) return `${rawDigits.slice(0, 6)}-${rawDigits.slice(6)}`;
+  if (rawDigits.length === 8) return `${rawDigits.slice(0, 7)}-${rawDigits.slice(7)}`;
+  return fallback;
+}
+
+function extractServersFromPageLines(lines: string[]): DetectedServerHeader[] {
+  const results: DetectedServerHeader[] = [];
+  const seenKeys = new Set<string>();
+  const excludedMasps = new Set(["5229604", "3740784", "522960", "374078"]);
+
+  const isBlacklistedName = (name: string) => {
+    const u = name.toUpperCase();
+    return (
+      u.includes("IMPRESSO EM") ||
+      u.includes("PÁGINA") ||
+      u.includes("PAGINA") ||
+      u.includes("SECRETARIA DE ESTADO") ||
+      u.includes("QUADRO INFORMATIVO") ||
+      u.includes("UNIDADE ADMINISTRATIVA") ||
+      u.includes("NOME DO SERVIDOR") ||
+      u.includes("EM SUBST") ||
+      u === "MASP" ||
+      u === "NOME"
+    );
+  };
+
+  const addServer = (item: DetectedServerHeader) => {
+    if (!item.nome || !item.cleanMaspDigits) return;
+    if (excludedMasps.has(item.cleanMaspDigits)) return;
+    if (isBlacklistedName(item.nome)) return;
+    const key = `${item.cleanMaspDigits}_${item.adm}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    results.push(item);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const uLine = line.toUpperCase();
+
+    // CRITICAL: Never treat EM SUBST. lines or Campo 19 substituído rows as primary servers
+    if (uLine.startsWith("EM SUBST") || uLine.includes("EM SUBST.") || uLine.includes("SUBSTITUÍDO") || uLine.includes("SUBSTITUIDO")) {
+      continue;
+    }
+
+    // Pattern A: Espelho table row "MASP ADM NOME [CARGO] [EX] [AF]"
+    const espelhoMatch = line.match(
+      /^(\d{6,8}-\d|\d{1,3}(?:\.\d{3}){1,2}-\d)\s+(\d{1,2})\s+([A-ZÀ-Ÿ][A-ZÀ-Ÿ\s\'.~^-]{3,}?)(?:\s+(PEBD|PEBS|PEBI|PEB|ASBD|ASB|ASBI|ATBD|ATB|ATBI|EEBD|EEB|EEBI|AEBD|AEB|TDE|ANE|SEB))?(?:\s+(\d{1,2}))?(?:\s+(\d{1,2}))?$/i
+    );
+    if (espelhoMatch) {
+      const cleanDigits = espelhoMatch[1].replace(/\D/g, "");
+      const masp = normalizeMaspDisplay(cleanDigits, espelhoMatch[1]);
+      const adm = espelhoMatch[2].padStart(2, "0");
+      const nome = espelhoMatch[3].trim().toUpperCase();
+      addServer({
+        nome,
+        masp,
+        cleanMaspDigits: cleanDigits,
+        adm,
+        cargo: espelhoMatch[4]?.toUpperCase(),
+        cod_sit_ex: espelhoMatch[5],
+        cod_sit_af: espelhoMatch[6]
+      });
+      continue;
+    }
+
+    // Pattern B: Classic SISAP row "NOME MASP ADM"
+    const classicMatch = line.match(
+      /^([A-ZÀ-Ÿ\s\'.~^-]{4,})\s+((?:\d{1,3}(?:\.?\d{3}){0,2}-?\d|\d{6,8}))\s+(\d{1,2})$/i
+    );
+    if (classicMatch) {
+      const detectedName = classicMatch[1].trim().toUpperCase();
+      const rawMasp = classicMatch[2].replace(/\D/g, "");
+      if (rawMasp.length >= 6 && rawMasp.length <= 9) {
+        addServer({
+          nome: detectedName,
+          masp: normalizeMaspDisplay(rawMasp, classicMatch[2]),
+          cleanMaspDigits: rawMasp,
+          adm: classicMatch[3].padStart(2, "0")
+        });
+        continue;
+      }
+    }
+
+    // Pattern C: Inline fallback "NOME MASP ADM"
+    const broadMatch = line.match(
+      /([A-ZÀ-Ÿ][A-ZÀ-Ÿ\s\'.~^-]{3,})\s+((?:\d{1,3}(?:\.?\d{3}){0,2}-?\d|\d{6,8}))\s+(\d{1,2})/i
+    );
+    if (broadMatch && !uLine.includes("NAT.") && !uLine.includes("QI DE ")) {
+      const detectedName = broadMatch[1].trim().toUpperCase();
+      const rawMasp = broadMatch[2].replace(/\D/g, "");
+      if (rawMasp.length >= 6 && rawMasp.length <= 9) {
+        addServer({
+          nome: detectedName,
+          masp: normalizeMaspDisplay(rawMasp, broadMatch[2]),
+          cleanMaspDigits: rawMasp,
+          adm: broadMatch[3].padStart(2, "0")
+        });
+      }
+    }
+  }
+
+  // Hyper-robust single-line fallback if nothing matched
+  if (results.length === 0) {
+    for (const line of lines) {
+      const uLine = line.toUpperCase();
+      if (uLine.startsWith("EM SUBST") || uLine.includes("EM SUBST.")) continue;
+      const mMatch = line.match(/(?:\d{1,3}(?:\.?\d{3}){1,2}-?\d|\b\d{6,8}-\d\b|\b\d{7,8}\b)/);
+      if (mMatch) {
+        const rawMaspStr = mMatch[0];
+        const cleanMaspDigits = rawMaspStr.replace(/\D/g, "");
+        if (excludedMasps.has(cleanMaspDigits)) continue;
+
+        let admVal = "01";
+        const lineWithoutMaspForAdm = line.replace(rawMaspStr, "");
+        const admMatch = lineWithoutMaspForAdm.match(/\b(0[1-9]|[1-9])\b/);
+        if (admMatch) admVal = admMatch[1];
+
+        let lineWithoutMasp = line.replace(rawMaspStr, "").replace(/\b(0[1-9]|[1-9])\b/g, "");
+        lineWithoutMasp = lineWithoutMasp.replace(/[|:;,\-\[\](){}]/g, " ");
+        const words = lineWithoutMasp.split(/\s+/).map(w => w.trim()).filter(w => w.length >= 2);
+        const nameCandidates: string[] = [];
+        for (const w of words) {
+          if (/^[A-ZÀ-Ÿ\s\'.~^-]+$/i.test(w)) {
+            const upperW = w.toUpperCase();
+            if (
+              !["PEB", "PEBD", "AEB", "ATB", "ASB", "EE", "EEB", "TDE", "ANE", "MASP", "ADM", "NOME",
+                "SERVIDOR", "CARGO", "SITUAÇÃO", "FUNCIONAL", "SITUACAO", "EX", "AF", "SRE", "SEE", "MG",
+                "IMPRESSO", "EM", "PÁGINA", "PAGINA"].includes(upperW)
+            ) {
+              nameCandidates.push(upperW);
+            }
+          }
+        }
+        if (nameCandidates.length >= 2) {
+          addServer({
+            nome: nameCandidates.join(" "),
+            masp: normalizeMaspDisplay(cleanMaspDigits, rawMaspStr),
+            cleanMaspDigits,
+            adm: admVal.padStart(2, "0")
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
 export function extractPdfData(parsedText: string) {
   let dynamicServidores: any[] = [];
   let extractedEscola = "E.E. \"Emília Esteves Marques\"";
@@ -286,18 +790,20 @@ export function extractPdfData(parsedText: string) {
   let extractedRespMasp = "374.078-4";
   let extractedDataResp = "18/05/2026";
 
-  if (parsedText) {
-    const linesForHeader = parsedText.split("\n").map(l => l.trim()).filter(Boolean);
+  const sanitizedParsedText = sanitizeCampo05RawText(parsedText || "");
+
+  if (sanitizedParsedText) {
+    const linesForHeader = sanitizedParsedText.split("\n").map(l => l.trim()).filter(Boolean);
     let foundHeaderRow = false;
     for (let i = 0; i < linesForHeader.length; i++) {
       const line = linesForHeader[i];
       const lineUpper = line.toUpperCase();
-      
-      // Multi-column row header pattern
-      const isTableLayoutHeader = (lineUpper.includes("CÓDIGO UNIDADE ADMINISTRATIVA") || lineUpper.includes("CODIGO UNIDADE ADMINISTRATIVA") || lineUpper.includes("UNIDADE ADMINISTRATIVA")) &&
-                                  (lineUpper.includes("CÓDIGO MUNICÍPIO") || lineUpper.includes("CODIGO MUNICIPIO") || lineUpper.includes("MUNICÍPIO")) &&
-                                  (lineUpper.includes("DESCRIÇÃO UNIDADE ADMINISTRATIVA") || lineUpper.includes("DESCRICAO UNIDADE ADMINISTRATIVA") || lineUpper.includes("DESCRIÇÃO UNIDADE"));
-                                  
+
+      const isTableLayoutHeader =
+        (lineUpper.includes("CÓDIGO UNIDADE ADMINISTRATIVA") || lineUpper.includes("CODIGO UNIDADE ADMINISTRATIVA") || lineUpper.includes("UNIDADE ADMINISTRATIVA")) &&
+        (lineUpper.includes("CÓDIGO MUNICÍPIO") || lineUpper.includes("CODIGO MUNICIPIO") || lineUpper.includes("MUNICÍPIO")) &&
+        (lineUpper.includes("DESCRIÇÃO UNIDADE ADMINISTRATIVA") || lineUpper.includes("DESCRICAO UNIDADE ADMINISTRATIVA") || lineUpper.includes("DESCRIÇÃO UNIDADE"));
+
       if (isTableLayoutHeader) {
         for (let j = i + 1; j < Math.min(linesForHeader.length, i + 5); j++) {
           const valLine = linesForHeader[j];
@@ -311,7 +817,7 @@ export function extractPdfData(parsedText: string) {
             let schoolNameRaw = matchInline[3].trim();
             schoolNameRaw = schoolNameRaw.replace(/\s+(?:1330|\d{7}|SIM|NÃO|NAO)$/i, "").trim();
             extractedEscola = schoolNameRaw;
-            
+
             if (matchInline[1] === "1330") {
               extractedMunicipio = "Carangola - MG";
             }
@@ -327,21 +833,38 @@ export function extractPdfData(parsedText: string) {
       for (let i = 0; i < linesForHeader.length; i++) {
         const line = linesForHeader[i];
         if (line.includes("Descrição Unidade Administrativa") || line.includes("Descricao Unidade Administrativa")) {
-          if (linesForHeader[i+1]) extractedEscola = linesForHeader[i+1];
+          if (linesForHeader[i + 1]) extractedEscola = linesForHeader[i + 1];
         }
         if (line.includes("Código Unidade Administrativa") || line.includes("Codigo Unidade Administrativa")) {
-          if (linesForHeader[i+1] && /^\d+$/.test(linesForHeader[i+1])) extractedCodigo = linesForHeader[i+1];
+          if (linesForHeader[i + 1] && /^\d+$/.test(linesForHeader[i + 1])) extractedCodigo = linesForHeader[i + 1];
         }
-      if (line.includes("Código Município") || line.includes("Codigo Municipio")) {
-        if (linesForHeader[i+1]) {
-          const mp = linesForHeader[i+1];
-          if (mp.includes("CARANGOLA") || mp.includes("1330")) {
-            extractedMunicipio = "Carangola - MG";
-          } else {
-            extractedMunicipio = mp;
+        if (line.includes("Código Município") || line.includes("Codigo Municipio")) {
+          if (linesForHeader[i + 1]) {
+            const mp = linesForHeader[i + 1];
+            if (mp.includes("CARANGOLA") || mp.includes("1330")) {
+              extractedMunicipio = "Carangola - MG";
+            } else {
+              extractedMunicipio = mp;
+            }
+          }
+        }
+        if (line.includes("MARIA CELIA MARINHO") || line.includes("MARIA CELIA DORNELAS")) {
+          extractedDiretorNome = "Maria Célia Dornelas Carvalho";
+          const m = line.match(/(\d{6})\s*\/\s*(\d+)/);
+          if (m) {
+            extractedDiretorMasp = `${m[1].slice(0, 3)}.${m[1].slice(3)}-${m[2]}`;
+          }
+          const dateMatch = line.match(/(\d{2}\/\d{2}\/\d{4})/);
+          if (dateMatch) {
+            extractedDataDiretor = dateMatch[1];
+            extractedDataResp = dateMatch[1];
           }
         }
       }
+    }
+
+    for (let i = 0; i < linesForHeader.length; i++) {
+      const line = linesForHeader[i];
       if (line.includes("MARIA CELIA MARINHO") || line.includes("MARIA CELIA DORNELAS")) {
         extractedDiretorNome = "Maria Célia Dornelas Carvalho";
         const m = line.match(/(\d{6})\s*\/\s*(\d+)/);
@@ -355,155 +878,106 @@ export function extractPdfData(parsedText: string) {
         }
       }
     }
-  }
 
-  // Scan outside the main foundHeaderRow conditional specifically for director/responsavel details
-  for (let i = 0; i < linesForHeader.length; i++) {
-    const line = linesForHeader[i];
-    if (line.includes("MARIA CELIA MARINHO") || line.includes("MARIA CELIA DORNELAS")) {
-      extractedDiretorNome = "Maria Célia Dornelas Carvalho";
-      const m = line.match(/(\d{6})\s*\/\s*(\d+)/);
-      if (m) {
-        extractedDiretorMasp = `${m[1].slice(0, 3)}.${m[1].slice(3)}-${m[2]}`;
-      }
-      const dateMatch = line.match(/(\d{2}\/\d{2}\/\d{4})/);
-      if (dateMatch) {
-        extractedDataDiretor = dateMatch[1];
-        extractedDataResp = dateMatch[1];
-      }
-    }
-  }
-
-    const pages = parsedText.split(/(?=SECRETARIA DE ESTADO DE EDUCAÇÃO|Quadro\s+Informativo|QUADRO\s+INFORMATIVO)/i);
+    const pages = sanitizedParsedText.split(/(?=SECRETARIA DE ESTADO DE EDUCAÇÃO|Quadro\s+Informativo|QUADRO\s+INFORMATIVO)/i);
 
     for (const pageText of pages) {
       if (!pageText.trim()) continue;
       const lines = pageText.split("\n").map(l => l.trim()).filter(Boolean);
-      
-      let sNome = "";
-      let sMasp = "";
-      let sAdm = "";
-      let sCargo = "-";
+      const detectedServers = extractServersFromPageLines(lines);
+      const campo05Blocks = extrairBlocosCampo05(pageText);
+
+      // Multi-server / Multi-Campo05-block 1:1 alignment path
+      if (detectedServers.length > 1 || (detectedServers.length >= 1 && campo05Blocks.length > 1)) {
+        const canonicalTaxacao = extractTaxacaoFromLines(lines);
+        const pageTaxacao = canonicalTaxacao.replace(/^Taxação:\s*/i, "");
+
+        for (let idx = 0; idx < detectedServers.length; idx++) {
+          const srvHeader = detectedServers[idx];
+          const matchedBlock = campo05Blocks[idx] || null;
+
+          const sCargoBase = srvHeader.cargo || "-";
+          const c12Result = detectedServers.length === 1 ? extrairCampo12DadosCargo(lines, pageText) : { codigo: "", simbolo: "", nivel: "", grau: "", encontrado: false };
+          const sCargo = sCargoBase !== "-" ? sCargoBase : (c12Result.simbolo || "-");
+          const sCodSitEx = srvHeader.cod_sit_ex || "18";
+          const sCodSitAf = srvHeader.cod_sit_af || "";
+
+          let detectedMotivoCode: number | null = matchedBlock?.motivo_codigo ?? 1;
+          let isDispensa = matchedBlock?.is_dispensa ?? false;
+          let informacoesText = matchedBlock?.informacoes || "";
+          let startDate = matchedBlock?.periodo_inicio || "";
+          let endDate = matchedBlock?.periodo_fim || "";
+          let grupoDispensa = matchedBlock?.grupo_codigo || "10";
+          let naturezaDispensa = matchedBlock?.natureza_codigo || "102";
+          let extractedLinhasAtribuicao = matchedBlock?.linhas_atribuicao || [];
+          let taxacao = matchedBlock?.taxacao || pageTaxacao;
+
+          if (!matchedBlock) {
+            informacoesText = `QI DE CONTRATAÇÃO DE ${startDate || "DD/MM/AAAA"} A ${endDate || "DD/MM/AAAA"} (${taxacao})`;
+          }
+
+          informacoesText = sanitizeCampo05Informacoes(informacoesText);
+
+          let finalCargoSimbolo = (sCargo || "").trim();
+          const isKnownCareerCheck = (c: string) => /^(PEBD|PEBS|PEBI|PEB|ASBD|ASB|ASBI|ATBD|ATB|ATBI|EEBD|EEB|EEBI|AEBD|AEB|TDE|ANE|SEB)(?:[-–]?[0-9I]+[A-Z]*)?$/i.test(c.trim());
+          if (!finalCargoSimbolo || finalCargoSimbolo === "-" || !isKnownCareerCheck(finalCargoSimbolo)) {
+            finalCargoSimbolo = detectedMotivoCode === 1 ? "PEBD" : "PEB";
+          }
+
+          const finalCargoCodigo = c12Result.codigo || finalCargoSimbolo.slice(0, 3);
+
+          dynamicServidores.push({
+            masp: srvHeader.masp,
+            adm: srvHeader.adm,
+            nome: srvHeader.nome,
+            cargo: finalCargoSimbolo,
+            campo12_cargo_simbolo: finalCargoSimbolo,
+            simbolo: finalCargoSimbolo,
+            campo12_simbolo: finalCargoSimbolo,
+            campo12_codigo: finalCargoCodigo,
+            campo12_nivel: c12Result.nivel || "I",
+            campo12_grau: c12Result.grau || "A",
+            cod_sit_ex: sCodSitEx,
+            cod_sit_af: sCodSitAf,
+            informacoes: informacoesText,
+            informacoes_adicionais: informacoesText,
+            motivo_codigo: detectedMotivoCode,
+            is_dispensa: isDispensa,
+            is_caso1_error: false,
+            taxacao,
+            periodo_inicio: startDate,
+            periodo_fim: isDispensa ? "" : endDate,
+            grupo_codigo: grupoDispensa,
+            natureza_codigo: naturezaDispensa,
+            linhas_atribuicao: extractedLinhasAtribuicao,
+            campo18_carga_horaria: extractedLinhasAtribuicao.map((l: any) => l.campo18_carga_horaria),
+            ...(matchedBlock?.substituido ? {
+              campo19_dados_substituido: {
+                masp: matchedBlock.substituido.masp,
+                adm: matchedBlock.substituido.adm,
+                nome: matchedBlock.substituido.nome,
+                motivo_afastamento: matchedBlock.substituido.motivo_afastamento
+              }
+            } : {})
+          });
+        }
+        continue;
+      }
+
+      // Single-server SISAP page path
+      const primaryServer = detectedServers[0];
+      let sNome = primaryServer?.nome || "";
+      let sMasp = primaryServer?.masp || "";
+      let sAdm = primaryServer?.adm || "";
+      let sCargo = primaryServer?.cargo || "-";
       let sCargoCodigo = "";
       let sCargoNivel = "";
       let sCargoGrau = "";
-      let sCodSitEx = "2";
-      let sCodSitAf = "";
-      
-      // Find Servidor name, masp, adm with Brazilian Portuguese support (supports À-Ÿ accents and dot formatting)
-      for (const line of lines) {
-        const m = line.match(/^([A-ZÀ-Ÿ\s\'.~^-]{4,})\s+((?:\d{1,3}(?:\.?\d{3}){0,2}-?\d|\d{6,8}))\s+(\d{1,2})$/i);
-        if (m) {
-          const detectedName = m[1].trim().toUpperCase();
-          if (!detectedName.includes("IMPRESSO EM") && !detectedName.includes("PÁGINA") && !detectedName.includes("PAGINA")) {
-            sNome = detectedName;
-            const rawMasp = m[2].replace(/\D/g, "");
-            if (rawMasp.length === 7) {
-              sMasp = rawMasp.slice(0, 6) + "-" + rawMasp.slice(6);
-            } else if (rawMasp.length === 8) {
-              sMasp = rawMasp.slice(0, 7) + "-" + rawMasp.slice(7);
-            } else {
-              sMasp = m[2];
-            }
-            sAdm = m[3].padStart(2, "0");
-          }
-        }
-      }
+      let sCodSitEx = primaryServer?.cod_sit_ex || "2";
+      let sCodSitAf = primaryServer?.cod_sit_af || "";
 
-      // Broad fallback scan if standard not matched
-      if (!sNome || !sMasp) {
-        for (const line of lines) {
-          const m = line.match(/([A-ZÀ-Ÿ][A-ZÀ-Ÿ\s\'.~^-]{3,})\s+((?:\d{1,3}(?:\.?\d{3}){0,2}-?\d|\d{6,8}))\s+(\d{1,2})/i);
-          if (m) {
-            const detectedName = m[1].trim().toUpperCase();
-            if (!detectedName.includes("IMPRESSO EM") && !detectedName.includes("PÁGINA") && !detectedName.includes("PAGINA")) {
-              sNome = detectedName;
-              const rawMasp = m[2].replace(/\D/g, "");
-              if (rawMasp.length === 7) {
-                sMasp = rawMasp.slice(0, 6) + "-" + rawMasp.slice(6);
-              } else if (rawMasp.length === 8) {
-                sMasp = rawMasp.slice(0, 7) + "-" + rawMasp.slice(7);
-              } else {
-                sMasp = m[2];
-              }
-              sAdm = m[3].padStart(2, "0");
-            }
-          }
-        }
-      }
-
-      // Hyper-robust multi-column government-aligned extraction mapping MASP and Name from typical SISAP layout
-      if (!sNome || !sMasp) {
-        for (const line of lines) {
-          // Find any MASP pattern (formatted or raw digits)
-          const mMatch = line.match(/(?:\d{1,3}(?:\.?\d{3}){1,2}-?\d|\b\d{6,8}-\d\b|\b\d{7,8}\b)/);
-          if (mMatch) {
-            const rawMaspStr = mMatch[0];
-            const cleanMaspDigits = rawMaspStr.replace(/\D/g, "");
-
-            // Skip Director and Responsavel MASPs to avoid mapping them as actual contract servers
-            if (cleanMaspDigits === "5229604" || cleanMaspDigits === "3740784" || cleanMaspDigits === "522960-4" || cleanMaspDigits === "374078-4" || cleanMaspDigits === "522960" || cleanMaspDigits === "374078") {
-              continue;
-            }
-
-            // Try to find ADM number (1 or 2 digits) on the same line, excluding the MASP itself
-            let admVal = "01";
-            const lineWithoutMaspForAdm = line.replace(rawMaspStr, "");
-            const admMatch = lineWithoutMaspForAdm.match(/\b(0[1-9]|[1-9])\b/);
-            if (admMatch) {
-              admVal = admMatch[1];
-            }
-
-            // Remove MASP and ADM and clean structural punctuations to leave words
-            let lineWithoutMasp = line.replace(rawMaspStr, "").replace(/\b(0[1-9]|[1-9])\b/g, "");
-            lineWithoutMasp = lineWithoutMasp.replace(/[|:;,\-\[\](){}]/g, " ");
-
-            // Extract all uppercase candidate name words
-            const words = lineWithoutMasp.split(/\s+/).map(w => w.trim()).filter(w => w.length >= 2);
-            const nameCandidates: string[] = [];
-            for (const w of words) {
-              if (/^[A-ZÀ-Ÿ\s\'.~^-]+$/i.test(w)) {
-                const upperW = w.toUpperCase();
-                if (
-                  upperW !== "PEB" && upperW !== "PEBD" && upperW !== "AEB" && 
-                  upperW !== "ATB" && upperW !== "ASB" && upperW !== "EE" && 
-                  upperW !== "EEB" && upperW !== "TDE" && upperW !== "ANE" && 
-                  upperW !== "MASP" && upperW !== "ADM" && upperW !== "NOME" &&
-                  upperW !== "SERVIDOR" && upperW !== "CARGO" && upperW !== "SITUAÇÃO" &&
-                  upperW !== "FUNCIONAL" && upperW !== "SITUACAO" && upperW !== "EX" &&
-                  upperW !== "AF" && upperW !== "SRE" && upperW !== "SEE" && upperW !== "MG" &&
-                  upperW !== "IMPRESSO" && upperW !== "EM" && upperW !== "PÁGINA" && upperW !== "PAGINA"
-                ) {
-                  nameCandidates.push(upperW);
-                }
-              }
-            }
-
-            if (nameCandidates.length >= 2) {
-              const detectedName = nameCandidates.join(" ");
-              sNome = detectedName;
-              sMasp = cleanMaspDigits.length === 7 
-                ? cleanMaspDigits.slice(0, 6) + "-" + cleanMaspDigits.slice(6) 
-                : cleanMaspDigits.length === 8 
-                ? cleanMaspDigits.slice(0, 7) + "-" + cleanMaspDigits.slice(7) 
-                : rawMaspStr;
-              sAdm = admVal.padStart(2, "0");
-              break; // Stop line scanning for this page once we find the server
-            }
-          }
-        }
-      }
-
-      // ==========================================
-      // EXTRAÇÃO DO CAMPO 12: DADOS DO CARGO (SÍMBOLO)
-      // O Quadro Informativo possui a seguinte estrutura oficial no Campo 12:
-      // [12 Dados Cargo]
-      // Código  | Símbolo | Nível | Grau
-      // PEB     | PEBD    | I     | A
-      // O sistema deve coletar onde está marcado "Símbolo" (ex: PEBD, ASBD, ATBD, etc.).
-      // ==========================================
       const c12Result = extrairCampo12DadosCargo(lines, pageText);
-      let foundSimbolo = false;
+      let foundSimbolo = sCargo !== "-";
       if (c12Result.encontrado && c12Result.simbolo) {
         sCargo = c12Result.simbolo;
         sCargoCodigo = c12Result.codigo;
@@ -512,10 +986,9 @@ export function extractPdfData(parsedText: string) {
         foundSimbolo = true;
       }
 
-      // Try to extract "Símbolo" for the Cargo Atual (Campo 12: Símbolo / Nível) if not yet found
       const isStopWordOrNumber = (str: string) => {
         const u = str.toUpperCase().trim();
-        if (/^\d+$/.test(u)) return true; // Números puros (ex: 21, 02, 18, 09, 30, etc.) são códigos funcionais, NÃO símbolos
+        if (/^\d+$/.test(u)) return true;
         const stopWords = [
           "SITUAÇÃO", "SITUACAO", "FUNCIONAL", "EXERCÍCIO", "EXERCICIO", "EX", "AF",
           "NOME", "MASP", "ADM", "TURNO", "NÍVEL", "NIVEL", "TIPO", "MODALIDADE",
@@ -530,34 +1003,24 @@ export function extractPdfData(parsedText: string) {
       };
 
       const findSimboloInTokens = (tokens: string[]): string | null => {
-        // Se temos par [Código, Símbolo], ex: ["PEB", "PEBD", "I", "A"] -> o 2º item é a coluna Símbolo (PEBD)
         if (tokens.length >= 2) {
           const t0 = tokens[0].toUpperCase();
           const t1 = tokens[1].toUpperCase();
           if (/^(PEB|ASB|ATB|EEB|AEB|TDE|ANE|SEB)$/i.test(t0) && /^(PEBD|PEBS|PEBI|PEB|ASBD|ASB|ASBI|ATBD|ATB|ATBI|EEBD|EEB|EEBI|AEBD|AEB|TDE|ANE|SEB)(?:[-–]?[0-9I]+[A-Z]*)?$/i.test(t1)) {
-            return t1; // Retorna Símbolo (PEBD), e não o Código (PEB)
+            return t1;
           }
         }
-        // Prioridade 1: Siglas com sufixo de designação ou especificação de carreira (PEBD, ASBD, ATBD, EEBD, AEBD, etc.)
         const specificRegex = /^(PEBD|PEBS|PEBI|ASBD|ASBI|ATBD|ATBI|EEBD|EEBI|AEBD|AEBI)(?:[-–]?[0-9I]+[A-Z]*)?$/i;
         for (const token of tokens) {
-          if (specificRegex.test(token)) {
-            return token.toUpperCase();
-          }
+          if (specificRegex.test(token)) return token.toUpperCase();
         }
-        // Prioridade 2: Siglas conhecidas com nível e grau (ex: PEBD1A, PEB1A)
         const formattedRegex = /^(PEBD|PEBS|PEBI|PEB|ASBD|ASB|ASBI|ATBD|ATB|ATBI|EEBD|EEB|EEBI|AEBD|AEB|TDE|ANE|SEB)(?:[-–]?[0-9I]+[A-Z]+)$/i;
         for (const token of tokens) {
-          if (formattedRegex.test(token)) {
-            return token.toUpperCase();
-          }
+          if (formattedRegex.test(token)) return token.toUpperCase();
         }
-        // Prioridade 3: Siglas conhecidas de carreiras da SEE-MG
         const knownRegex = /^(PEBD|PEBS|PEBI|PEB|ASBD|ASB|ASBI|ATBD|ATB|ATBI|EEBD|EEB|EEBI|AEBD|AEB|TDE|ANE|SEB)(?:[-–]?[0-9I]+[A-Z]*)?$/i;
         for (const token of tokens) {
-          if (knownRegex.test(token) && !isStopWordOrNumber(token)) {
-            return token.toUpperCase();
-          }
+          if (knownRegex.test(token) && !isStopWordOrNumber(token)) return token.toUpperCase();
         }
         return null;
       };
@@ -566,44 +1029,25 @@ export function extractPdfData(parsedText: string) {
         for (let i = 0; i < lines.length; i++) {
           const lineUpper = lines[i].toUpperCase();
           if (lineUpper.includes("SÍMBOLO") || lineUpper.includes("SIMBOLO") || lineUpper.includes("SÍMB") || lineUpper.includes("SIMB")) {
-            let cleanLine = lineUpper
-              .replace(/SÍMBOLO/g, " ")
-              .replace(/SIMBOLO/g, " ")
-              .replace(/SÍMB/g, " ")
-              .replace(/SIMB/g, " ")
-              .replace(/CARGO/g, " ")
-              .replace(/NÍVEL/g, " ")
-              .replace(/NIVEL/g, " ")
-              .replace(/FUNÇÃO/g, " ")
-              .replace(/FUNCAO/g, " ")
+            const cleanLine = lineUpper
+              .replace(/SÍMBOLO|SIMBOLO|SÍMB|SIMB|CARGO|NÍVEL|NIVEL|FUNÇÃO|FUNCAO/g, " ")
               .replace(/[|:;,\-\[\](){}\/]/g, " ")
               .trim();
-            
             if (cleanLine) {
-              const parts = cleanLine.split(/\s+/).filter(Boolean);
-              const sym = findSimboloInTokens(parts);
+              const sym = findSimboloInTokens(cleanLine.split(/\s+/).filter(Boolean));
               if (sym) {
                 sCargo = sym;
                 foundSimbolo = true;
                 break;
               }
             }
-            // Check subsequent lines if we found the keyword header but not the symbol code on the same line
             for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
-              const candidateUpper = lines[j].toUpperCase();
-              let cleanCandidate = candidateUpper
-                .replace(/CARGO/g, " ")
-                .replace(/NÍVEL/g, " ")
-                .replace(/NIVEL/g, " ")
-                .replace(/FUNÇÃO/g, " ")
-                .replace(/FUNCAO/g, " ")
+              const cleanCandidate = lines[j].toUpperCase()
+                .replace(/CARGO|NÍVEL|NIVEL|FUNÇÃO|FUNCAO/g, " ")
                 .replace(/[|:;,\-\[\](){}\/]/g, " ")
                 .trim();
-              if (cleanCandidate && 
-                  !cleanCandidate.includes("MÊS REFERÊNCIA") && 
-                  !cleanCandidate.includes("MES REFERENCIA")) {
-                const parts = cleanCandidate.split(/\s+/).filter(Boolean);
-                const sym = findSimboloInTokens(parts);
+              if (cleanCandidate && !cleanCandidate.includes("MÊS REFERÊNCIA") && !cleanCandidate.includes("MES REFERENCIA")) {
+                const sym = findSimboloInTokens(cleanCandidate.split(/\s+/).filter(Boolean));
                 if (sym) {
                   sCargo = sym;
                   foundSimbolo = true;
@@ -616,22 +1060,16 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      // Proximity-based lookup as a reliable fallback using the lines immediately following the server name match
       if (!foundSimbolo && sNome) {
         const nameIdx = lines.findIndex(l => l.toUpperCase().includes(sNome));
         if (nameIdx !== -1) {
           for (let k = nameIdx + 1; k < Math.min(lines.length, nameIdx + 6); k++) {
-            const nextLineUpper = lines[k].toUpperCase();
-            let cleanNext = nextLineUpper
-              .replace(/CARGO/g, " ")
-              .replace(/NÍVEL/g, " ")
-              .replace(/NIVEL/g, " ")
+            const cleanNext = lines[k].toUpperCase()
+              .replace(/CARGO|NÍVEL|NIVEL/g, " ")
               .replace(/[|:;,\-\[\](){}\/]/g, " ")
               .trim();
-            if (cleanNext && 
-                !cleanNext.includes("MÊS REFERÊNCIA") && !cleanNext.includes("MES REFERENCIA")) {
-              const parts = cleanNext.split(/\s+/).filter(Boolean);
-              const sym = findSimboloInTokens(parts);
+            if (cleanNext && !cleanNext.includes("MÊS REFERÊNCIA") && !cleanNext.includes("MES REFERENCIA")) {
+              const sym = findSimboloInTokens(cleanNext.split(/\s+/).filter(Boolean));
               if (sym) {
                 sCargo = sym;
                 foundSimbolo = true;
@@ -642,7 +1080,6 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      // Specific career symbol code deep search fallback if foundSimbolo is false
       if (!foundSimbolo) {
         const symbolRegex = /\b(PEBD|PEBS|PEBI|ASBD|ASBI|ATBD|ATBI|EEBD|EEBI|AEBD|AEBI|PEB|ASB|ATB|EEB|AEB|TDE|ANE)\s*[-–]?\s*(?:[1-9]|I+)?\s*[A-Z]?\b/i;
         for (const line of lines) {
@@ -655,68 +1092,25 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      // Career signature fallback if still not found
-      if (!foundSimbolo) {
-        for (const line of lines) {
-          const upperLine = line.toUpperCase();
-          if (upperLine.includes("ASBD")) {
-            sCargo = "ASBD";
-            break;
-          } else if (upperLine.includes("ASB ") || upperLine.includes("ASB1") || upperLine.includes("ASB")) {
-            sCargo = "ASB";
-            break;
-          } else if (upperLine.includes("PEBD")) {
-            sCargo = "PEBD";
-            break;
-          } else if (upperLine.includes("PEB ") || upperLine.includes("PEB1") || upperLine.includes("PEB")) {
-            sCargo = "PEB";
-            break;
-          } else if (upperLine.includes("ATBD")) {
-            sCargo = "ATBD";
-            break;
-          } else if (upperLine.includes("ATB ") || upperLine.includes("ATB1") || upperLine.includes("ATB")) {
-            sCargo = "ATB";
-            break;
-          } else if (upperLine.includes("EEBD")) {
-            sCargo = "EEBD";
-            break;
-          } else if (upperLine.includes("EEB ") || upperLine.includes("EEB1") || upperLine.includes("EEB")) {
-            sCargo = "EEB";
-            break;
-          } else if (upperLine.includes("AEBD")) {
-            sCargo = "AEBD";
-            break;
-          } else if (upperLine.includes("AEB ") || upperLine.includes("AEB1") || upperLine.includes("AEB")) {
-            sCargo = "AEB";
-            break;
-          } else if (upperLine.includes("TDE ") || upperLine.includes("TDE1") || upperLine.includes("TDE")) {
-            sCargo = "TDE";
-            break;
-          } else if (upperLine.includes("ANE ") || upperLine.includes("ANE1") || upperLine.includes("ANE")) {
-            sCargo = "ANE";
-            break;
-          }
-        }
-      }
-
-      // Situação de Exercício lookup (prioritário) ou fallback em Situação Funcional
-      let foundSitEx = false;
-      for (let i = 0; i < lines.length; i++) {
-        const lineUpper = lines[i].toUpperCase();
-        if (lineUpper.includes("SITUAÇÃO DE EXERCÍCIO") || lineUpper.includes("SITUACAO DE EXERCICIO") || lineUpper.includes("SITUAÇÃO DE EXERCIC") || lineUpper.includes("SITUACAO DE EXERCIC")) {
-          for (let j = i + 1; j < Math.min(lines.length, i + 5); j++) {
-            const parts = lines[j].split(/\s+/);
-            if (parts[0] && /^\d+$/.test(parts[0])) {
-              sCodSitEx = parts[0];
-              foundSitEx = true;
-              break;
+      // Situação de Exercício lookup
+      let foundSitEx = Boolean(primaryServer?.cod_sit_ex);
+      if (!foundSitEx) {
+        for (let i = 0; i < lines.length; i++) {
+          const lineUpper = lines[i].toUpperCase();
+          if (lineUpper.includes("SITUAÇÃO DE EXERCÍCIO") || lineUpper.includes("SITUACAO DE EXERCICIO") || lineUpper.includes("SITUAÇÃO DE EXERCIC") || lineUpper.includes("SITUACAO DE EXERCIC")) {
+            for (let j = i + 1; j < Math.min(lines.length, i + 5); j++) {
+              const parts = lines[j].split(/\s+/);
+              if (parts[0] && /^\d+$/.test(parts[0])) {
+                sCodSitEx = parts[0];
+                foundSitEx = true;
+                break;
+              }
             }
+            if (foundSitEx) break;
           }
-          if (foundSitEx) break;
         }
       }
 
-      // Fallback para Situação Funcional caso não encontre Situação de Exercício
       if (!foundSitEx) {
         for (let i = 0; i < lines.length; i++) {
           if (lines[i].includes("Situação Funcional") || lines[i].includes("Situacao Funcional")) {
@@ -733,104 +1127,101 @@ export function extractPdfData(parsedText: string) {
       }
 
       // Check Campo 5 (Motivo da Movimentação: 1 - Contratação, 2 - Dispensa, 3 - Função)
-      // Baseado exclusivamente na marcação visual do checkbox [X] no item correspondente
       let detectedMotivoCode: number | null = null;
       let isDispensa = false;
       let singleDateDispensa = "";
       let grupoDispensa = "10";
       let naturezaDispensa = "102";
 
-      for (const line of lines) {
-        const uLine = line.toUpperCase().trim();
+      // Check explicit pre-formatted Campo 05 block header first if present
+      const singleBlock = campo05Blocks[0] || null;
+      if (singleBlock && singleBlock.motivo_codigo) {
+        detectedMotivoCode = singleBlock.motivo_codigo;
+        isDispensa = singleBlock.is_dispensa;
+      }
 
-        // 1. Check Opção 2 (Dispensa / Rescisão) FIRST to avoid false positives from table headers
-        const isOpt2 = 
-          /(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))\s*(?:2\b|DISPENSA|RESCIS[ÃA]O)/i.test(uLine) ||
-          /(?:2\b\s*[-–]?\s*(?:DISPENSA|RESCIS[ÃA]O)?|DISPENSA|RESCIS[ÃA]O)\s*(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))/i.test(uLine) ||
-          uLine.includes("[X] 2") || uLine.includes("(X) 2") || uLine.includes("[X]2") || uLine.includes("(X)2") ||
-          uLine.includes("2 - DISPENSA (X)") || uLine.includes("2 - DISPENSA / RESCISÃO (X)") || uLine.includes("2 - RESCISÃO (X)") ||
-          uLine.includes("[X] DISPENSA") || uLine.includes("(X) DISPENSA") || uLine.includes("X 2 - DISPENSA") || uLine.includes("DISPENSA (X)");
+      if (detectedMotivoCode === null) {
+        for (const line of lines) {
+          const uLine = line.toUpperCase().trim();
 
-        if (isOpt2) {
-          detectedMotivoCode = 2;
-          isDispensa = true;
-          break;
-        }
+          const isOpt2 =
+            /(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))\s*(?:2\b|DISPENSA|RESCIS[ÃA]O)/i.test(uLine) ||
+            /(?:2\b\s*[-–]?\s*(?:DISPENSA|RESCIS[ÃA]O)?|DISPENSA|RESCIS[ÃA]O)\s*(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))/i.test(uLine) ||
+            uLine.includes("[X] 2") || uLine.includes("(X) 2") || uLine.includes("[X]2") || uLine.includes("(X)2") ||
+            uLine.includes("2 - DISPENSA (X)") || uLine.includes("2 - DISPENSA / RESCISÃO (X)") || uLine.includes("2 - RESCISÃO (X)") ||
+            uLine.includes("[X] DISPENSA") || uLine.includes("(X) DISPENSA") || uLine.includes("X 2 - DISPENSA") || uLine.includes("DISPENSA (X)") ||
+            /^QI\s+DE\s+DISPENSA\b/i.test(uLine) || /^DISPENSA\s+EM\s+\d{2}\/\d{2}\/\d{4}\b/i.test(uLine);
 
-        // 2. Check Opção 1 (Contratação / Designação) with strict boundary regexes (avoiding EX 1 or .* overlap)
-        const isOpt1 = 
-          /(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))\s*(?:1\b|CONTRATA[ÇC][ÃA]O|DESIGNA[ÇC][ÃA]O)/i.test(uLine) ||
-          /(?:1\b\s*[-–]?\s*(?:CONTRATA[ÇC][ÃA]O|DESIGNA[ÇC][ÃA]O)?|CONTRATA[ÇC][ÃA]O|DESIGNA[ÇC][ÃA]O)\s*(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))/i.test(uLine) ||
-          uLine.includes("[X] 1") || uLine.includes("(X) 1") || uLine.includes("[X]1") || uLine.includes("(X)1") ||
-          uLine.includes("1 - CONTRATAÇÃO (X)") || uLine.includes("1 - CONTRATAÇÃO / DESIGNAÇÃO (X)") || uLine.includes("1 - DESIGNAÇÃO (X)") ||
-          uLine.includes("[X] CONTRATAÇÃO") || uLine.includes("(X) CONTRATAÇÃO");
+          if (isOpt2) {
+            detectedMotivoCode = 2;
+            isDispensa = true;
+            break;
+          }
 
-        if (isOpt1) {
-          detectedMotivoCode = 1;
-          isDispensa = false;
-          break;
-        }
+          const isOpt1 =
+            /(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))\s*(?:1\b|CONTRATA[ÇC][ÃA]O|DESIGNA[ÇC][ÃA]O)/i.test(uLine) ||
+            /(?:1\b\s*[-–]?\s*(?:CONTRATA[ÇC][ÃA]O|DESIGNA[ÇC][ÃA]O)?|CONTRATA[ÇC][ÃA]O|DESIGNA[ÇC][ÃA]O)\s*(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))/i.test(uLine) ||
+            uLine.includes("[X] 1") || uLine.includes("(X) 1") || uLine.includes("[X]1") || uLine.includes("(X)1") ||
+            uLine.includes("1 - CONTRATAÇÃO (X)") || uLine.includes("1 - CONTRATAÇÃO / DESIGNAÇÃO (X)") || uLine.includes("1 - DESIGNAÇÃO (X)") ||
+            uLine.includes("[X] CONTRATAÇÃO") || uLine.includes("(X) CONTRATAÇÃO") ||
+            /^QI\s+DE\s+CONTRATA[ÇC][ÃA]O\b/i.test(uLine);
 
-        // 3. Check Opção 3 (Função Pública / Cargo)
-        const isOpt3 = 
-          /(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))\s*(?:3\b|FUN[ÇC][ÃA]O|CARGO)/i.test(uLine) ||
-          /(?:3\b\s*[-–]?\s*(?:FUN[ÇC][ÃA]O|CARGO)?|FUN[ÇC][ÃA]O|CARGO)\s*(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))/i.test(uLine) ||
-          uLine.includes("[X] 3") || uLine.includes("(X) 3") || uLine.includes("[X]3") || uLine.includes("(X)3") ||
-          uLine.includes("3 - CARGO (X)") || uLine.includes("3 - FUNÇÃO (X)");
+          if (isOpt1) {
+            detectedMotivoCode = 1;
+            isDispensa = false;
+            break;
+          }
 
-        if (isOpt3) {
-          detectedMotivoCode = 3;
-          isDispensa = false;
-          break;
+          const isOpt3 =
+            /(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))\s*(?:3\b|FUN[ÇC][ÃA]O|CARGO)/i.test(uLine) ||
+            /(?:3\b\s*[-–]?\s*(?:FUN[ÇC][ÃA]O|CARGO)?|FUN[ÇC][ÃA]O|CARGO)\s*(?:\[\s*[Xx✓✔8*■]\s*\]|\(\s*[Xx✓✔8*■]\s*\))/i.test(uLine) ||
+            uLine.includes("[X] 3") || uLine.includes("(X) 3") || uLine.includes("[X]3") || uLine.includes("(X)3") ||
+            uLine.includes("3 - CARGO (X)") || uLine.includes("3 - FUNÇÃO (X)");
+
+          if (isOpt3) {
+            detectedMotivoCode = 3;
+            isDispensa = false;
+            break;
+          }
         }
       }
 
-      // Fallback: Default to 1 (Contratação) if no checkmark found
       if (detectedMotivoCode === null) {
         detectedMotivoCode = 1;
         isDispensa = false;
       }
 
-      const motivoCampo5Str = detectedMotivoCode === 2 
-        ? "2 - DISPENSA / RESCISÃO" 
-        : (detectedMotivoCode === 3 ? "3 - FUNÇÃO PÚBLICA / CARGO" : "1 - CONTRATAÇÃO / DESIGNAÇÃO");
-
-      if (detectedMotivoCode === 2) {
-        isDispensa = true;
-      } else {
-        isDispensa = false;
-      }
+      isDispensa = detectedMotivoCode === 2;
 
       if (isDispensa) {
-        // Campo 17: Data Única de Desligamento (Efetiva Dispensa / Desligamento)
-        // Campo 16: Grupo e Código da Natureza de Movimentação
-        let foundCampo17Date = false;
+        if (singleBlock?.periodo_inicio) {
+          singleDateDispensa = singleBlock.periodo_inicio;
+          grupoDispensa = singleBlock.grupo_codigo || grupoDispensa;
+          naturezaDispensa = singleBlock.natureza_codigo || naturezaDispensa;
+        }
+        let foundCampo17Date = Boolean(singleDateDispensa);
 
-        for (let i = 0; i < lines.length; i++) {
-          const uLine = lines[i].toUpperCase();
-          if (
-            uLine.includes("CAMPO 17") ||
-            uLine.includes("17 -") ||
-            uLine.includes("17.") ||
-            uLine.includes("EFETIVA DISPENSA") ||
-            uLine.includes("DESLIGAMENTO") ||
-            uLine.includes("PERÍODO") ||
-            uLine.includes("PERIODO")
-          ) {
-            for (let j = i; j < Math.min(lines.length, i + 4); j++) {
-              const dtMatches = lines[j].match(/\b(\d{2}\/\d{2}\/\d{4})\b/g);
-              if (dtMatches && dtMatches.length > 0) {
-                // Read start date of Campo 17 - Período [Início]
-                singleDateDispensa = dtMatches[0];
-                foundCampo17Date = true;
-                break;
+        if (!foundCampo17Date) {
+          for (let i = 0; i < lines.length; i++) {
+            const uLine = lines[i].toUpperCase();
+            if (
+              uLine.includes("CAMPO 17") || uLine.includes("17 -") || uLine.includes("17.") ||
+              uLine.includes("EFETIVA DISPENSA") || uLine.includes("DESLIGAMENTO") ||
+              uLine.includes("PERÍODO") || uLine.includes("PERIODO")
+            ) {
+              for (let j = i; j < Math.min(lines.length, i + 4); j++) {
+                const dtMatches = lines[j].match(/\b(\d{2}\/\d{2}\/\d{4})\b/g);
+                if (dtMatches && dtMatches.length > 0) {
+                  singleDateDispensa = dtMatches[0];
+                  foundCampo17Date = true;
+                  break;
+                }
               }
+              if (foundCampo17Date) break;
             }
-            if (foundCampo17Date) break;
           }
         }
 
-        // Search for Campo 16 Natureza / Grupo
         for (let i = 0; i < lines.length; i++) {
           const uLine = lines[i].toUpperCase();
           if (uLine.includes("CAMPO 16") || uLine.includes("16 -") || uLine.includes("16.") || uLine.includes("GRUPO") || uLine.includes("NATUREZA")) {
@@ -849,9 +1240,7 @@ export function extractPdfData(parsedText: string) {
           const allDates: string[] = [];
           for (const line of lines) {
             const dtMatches = line.match(/\b(\d{2}\/\d{2}\/\d{4})\b/g);
-            if (dtMatches) {
-              allDates.push(...dtMatches);
-            }
+            if (dtMatches) allDates.push(...dtMatches);
           }
           if (allDates.length > 0) {
             singleDateDispensa = allDates[0];
@@ -859,19 +1248,13 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      // Carga Horária rows / Linhas de Atribuição (Campos 16, 17 e 18)
       const cargaLines: string[] = [];
       const extractedLinhasAtribuicao: any[] = [];
-      let startDate = "";
-      let endDate = "";
+      let startDate = singleBlock?.periodo_inicio || "";
+      let endDate = singleBlock?.periodo_fim || "";
 
       for (const line of lines) {
-        // Broad pattern 1 for Campo 16, 17, 18 lines:
-        // Group, Nature, StartDate, EndDate, then Carga Horária parameters
-        // Ex: "10 102 01/02/2026 31/12/2026 30 03 01 12345 PORTUGUES 15 15"
         const m1 = line.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{2}\/\d{2}\/\d{4})\s+(\d{2}\/\d{2}\/\d{4})\s+(.+)/);
-
-        // Pattern 2 for lines with explicit labels (NAT., TIPO, NÍVEL, etc.)
         const hasNatOrTipo = line.includes("NAT.") || line.includes("TIPO") || line.includes("NÍVEL") || line.includes("NIVEL");
 
         if (m1) {
@@ -919,22 +1302,9 @@ export function extractPdfData(parsedText: string) {
             natureza_codigo: nature,
             data_inicio: start,
             data_termino: end,
-            campo16_grupo_natureza: {
-              grupo_codigo: group,
-              natureza_codigo: nature
-            },
-            campo17_periodo: {
-              data_inicio: start,
-              data_termino: end
-            },
-            campo18_carga_horaria: {
-              tipo,
-              nivel,
-              modalidade: modal,
-              materia,
-              aulas,
-              turno
-            }
+            campo16_grupo_natureza: { grupo_codigo: group, natureza_codigo: nature },
+            campo17_periodo: { data_inicio: start, data_termino: end },
+            campo18_carga_horaria: { tipo, nivel, modalidade: modal, materia, aulas, turno }
           });
         } else if (hasNatOrTipo) {
           const natMatch = line.match(/(?:NAT\.?|NATUREZA|GRUPO)?\s*(\d{1,3})[-–\s]+(\d{1,3})/i);
@@ -944,7 +1314,7 @@ export function extractPdfData(parsedText: string) {
           const modalMatch = line.match(/MODAL(?:IDADE)?\s*(\d+)/i);
           const turnoMatch = line.match(/TURNO\s*(\d+)/i);
           const rbMatch = line.match(/(?:RB|AEC|AULAS?)\s*(\d+)/i);
-          
+
           let disciplina = "";
           const mDisc = line.match(/(?:\d{5}\s+|MATÉRIA\s+|MATERIA\s+)([A-ZÂÃÇÉÍÓÚ\s\-]+?)(?=\s*–|\s*-|\s*RB|\s*AEC|\s*TURNO|\s*TIPO|$)/i);
           if (mDisc) disciplina = mDisc[1].trim();
@@ -972,27 +1342,13 @@ export function extractPdfData(parsedText: string) {
             natureza_codigo: nat,
             data_inicio: st,
             data_termino: en,
-            campo16_grupo_natureza: {
-              grupo_codigo: grp,
-              natureza_codigo: nat
-            },
-            campo17_periodo: {
-              data_inicio: st,
-              data_termino: en
-            },
-            campo18_carga_horaria: {
-              tipo: tp,
-              nivel: nv,
-              modalidade: md,
-              materia: mat,
-              aulas: als,
-              turno: trn
-            }
+            campo16_grupo_natureza: { grupo_codigo: grp, natureza_codigo: nat },
+            campo17_periodo: { data_inicio: st, data_termino: en },
+            campo18_carga_horaria: { tipo: tp, nivel: nv, modalidade: md, materia: mat, aulas: als, turno: trn }
           });
         }
       }
 
-      // Fallback: Scan lines for date range if not found in Carga Horária rows
       if (!startDate || !endDate) {
         for (const line of lines) {
           const matchRange = line.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/);
@@ -1018,18 +1374,36 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      // Substituído details lookup
-      let substituidoStr = "";
-      for (const line of lines) {
-        const subMatch = line.match(/((?:\d{1,3}(?:\.?\d{3}){0,2}-?\d|\d{6,8}))\s+([A-ZÀ-Ÿ\s\'.~^-]{4,})\s+(\d{2})\s+(\d{2})\s+(\d{3})\s+([A-Z]{2,4})/i);
-        if (subMatch) {
-          const rawM = subMatch[1].replace(/\D/g, "");
-          if (rawM.length >= 6 && rawM.length <= 9) {
-            const sm = rawM.length >= 7 ? rawM.slice(0, 7) + "-" + rawM.slice(7) : rawM;
-            const sn = subMatch[2].trim().toUpperCase();
-            const sa = subMatch[3].padStart(2, "0");
-            substituidoStr = `EM SUBST. MASP ${sm}, ADM ${sa} – ${sn}`;
+      // Substituído details lookup (EM SUBST. line first, then Campo 19 tabular fallback)
+      let substituidoStr = singleBlock?.substituido?.formatted || "";
+      let parsedSubObj: ParsedEmSubst | null = singleBlock?.substituido || null;
+
+      if (!substituidoStr) {
+        for (const line of lines) {
+          const parsedEmSubst = parseEmSubstLine(line);
+          if (parsedEmSubst) {
+            substituidoStr = parsedEmSubst.formatted;
+            parsedSubObj = parsedEmSubst;
             break;
+          }
+        }
+      }
+
+      if (!substituidoStr) {
+        for (const line of lines) {
+          const subMatch = line.match(/((?:\d{1,3}(?:\.?\d{3}){0,2}-?\d|\d{6,8}))\s+([A-ZÀ-Ÿ\s\'.~^-]{4,})\s+(\d{2})\s+(\d{2})\s+(\d{3})\s+([A-Z]{2,4})/i);
+          if (subMatch) {
+            const rawM = subMatch[1].replace(/\D/g, "");
+            if (rawM.length >= 6 && rawM.length <= 9) {
+              const sm = normalizeMaspDisplay(rawM, subMatch[1]);
+              const sn = subMatch[2].trim().toUpperCase();
+              const sa = subMatch[3].padStart(2, "0");
+              if (sm !== sMasp) {
+                substituidoStr = `EM SUBST. MASP ${sm}, ADM ${sa} - ${sn}`;
+                parsedSubObj = { masp: sm, adm: sa, nome: sn, formatted: substituidoStr };
+                break;
+              }
+            }
           }
         }
       }
@@ -1040,11 +1414,12 @@ export function extractPdfData(parsedText: string) {
           if (altMatch && !line.includes("Nome do Servidor") && line.substring(0, 10).indexOf(altMatch[1]) !== -1) {
             const rawM = altMatch[1].replace(/\D/g, "");
             if (rawM.length >= 6 && rawM.length <= 9) {
-              const sm = rawM.length >= 7 ? rawM.slice(0, 7) + "-" + rawM.slice(7) : rawM;
+              const sm = normalizeMaspDisplay(rawM, altMatch[1]);
               const sn = altMatch[2].trim().toUpperCase();
               const sa = altMatch[3].padStart(2, "0");
-              if (sn && sn !== "MASP" && sn !== "NOME" && sn.split(" ").length > 1) {
-                substituidoStr = `EM SUBST. MASP ${sm}, ADM ${sa} – ${sn}`;
+              if (sm !== sMasp && sn && sn !== "MASP" && sn !== "NOME" && sn.split(" ").length > 1) {
+                substituidoStr = `EM SUBST. MASP ${sm}, ADM ${sa} - ${sn}`;
+                parsedSubObj = { masp: sm, adm: sa, nome: sn, formatted: substituidoStr };
                 break;
               }
             }
@@ -1052,13 +1427,12 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      // Taxação process state
       const canonicalTaxacao = extractTaxacaoFromLines(lines);
-      let taxacao = canonicalTaxacao.replace(/^Taxação:\s*/i, "");
+      let taxacao = singleBlock?.taxacao || canonicalTaxacao.replace(/^Taxação:\s*/i, "");
 
       if (sNome && sMasp) {
         const infoLines: string[] = [];
-        const isCaso1Error = (detectedMotivoCode === null);
+        const isCaso1Error = detectedMotivoCode === null;
 
         if (isCaso1Error) {
           taxacao = "ERRO_LEITURA";
@@ -1073,26 +1447,25 @@ export function extractPdfData(parsedText: string) {
           }
         }
 
-        let informacoesText = infoLines.join("\n");
+        let informacoesText = sanitizeCampo05Informacoes(infoLines.join("\n"));
         const targetCodes = [
           "11-287", "11-288", "11-387", "11-388",
           "11-278", "11-378", "11-279", "11-379",
           "11-289", "11-389", "11-380"
         ];
         const hasTargetCode = targetCodes.some(code => {
-          const rawCode = code.replace("-", ""); // e.g. "11287"
-          const slashCode = code.replace("-", "/"); // e.g. "11/287"
-          const spaceCode = code.replace("-", " "); // e.g. "11 287"
-          return informacoesText.includes(code) || 
-                 informacoesText.includes(rawCode) || 
-                 informacoesText.includes(slashCode) || 
-                 informacoesText.includes(spaceCode);
+          const rawCode = code.replace("-", "");
+          const slashCode = code.replace("-", "/");
+          const spaceCode = code.replace("-", " ");
+          return informacoesText.includes(code) ||
+            informacoesText.includes(rawCode) ||
+            informacoesText.includes(slashCode) ||
+            informacoesText.includes(spaceCode);
         });
         if (hasTargetCode) {
           informacoesText = informacoesText.replace(/\bRB\b/gi, "AEC");
         }
 
-        // Validação de integridade do Símbolo do Cargo (Campo 12 do QI)
         let finalCargoSimbolo = (sCargo || "").trim();
         const isKnownCareerCheck = (c: string) => /^(PEBD|PEBS|PEBI|PEB|ASBD|ASB|ASBI|ATBD|ATB|ATBI|EEBD|EEB|EEBI|AEBD|AEB|TDE|ANE|SEB)(?:[-–]?[0-9I]+[A-Z]*)?$/i.test(c.trim());
         const invalidCargoStrings = ["GRAU", "N", "S", "C", "CODIGO", "CÓDIGO", "SIMBOLO", "SÍMBOLO", "NIVEL", "NÍVEL", "CATEGORIA", "PROFISSIONAL", "DADOS", "RECEBIMENTO", "-"];
@@ -1113,9 +1486,9 @@ export function extractPdfData(parsedText: string) {
           }
         }
 
-        let finalCargoCodigo = sCargoCodigo || (finalCargoSimbolo.startsWith("PEB") ? "PEB" : finalCargoSimbolo.startsWith("ASB") ? "ASB" : finalCargoSimbolo.startsWith("ATB") ? "ATB" : finalCargoSimbolo.startsWith("EEB") ? "EEB" : finalCargoSimbolo.startsWith("AEB") ? "AEB" : finalCargoSimbolo);
-        let finalCargoNivel = sCargoNivel || "I";
-        let finalCargoGrau = sCargoGrau || "A";
+        const finalCargoCodigo = sCargoCodigo || (finalCargoSimbolo.startsWith("PEB") ? "PEB" : finalCargoSimbolo.startsWith("ASB") ? "ASB" : finalCargoSimbolo.startsWith("ATB") ? "ATB" : finalCargoSimbolo.startsWith("EEB") ? "EEB" : finalCargoSimbolo.startsWith("AEB") ? "AEB" : finalCargoSimbolo);
+        const finalCargoNivel = sCargoNivel || "I";
+        const finalCargoGrau = sCargoGrau || "A";
 
         dynamicServidores.push({
           masp: sMasp,
@@ -1135,13 +1508,21 @@ export function extractPdfData(parsedText: string) {
           motivo_codigo: detectedMotivoCode,
           is_dispensa: detectedMotivoCode === 2,
           is_caso1_error: isCaso1Error,
-          taxacao: taxacao,
+          taxacao,
           periodo_inicio: isDispensa ? singleDateDispensa : startDate,
           periodo_fim: isDispensa ? "" : endDate,
           grupo_codigo: grupoDispensa,
           natureza_codigo: naturezaDispensa,
           linhas_atribuicao: extractedLinhasAtribuicao,
-          campo18_carga_horaria: extractedLinhasAtribuicao.map(l => l.campo18_carga_horaria)
+          campo18_carga_horaria: extractedLinhasAtribuicao.map(l => l.campo18_carga_horaria),
+          ...(parsedSubObj ? {
+            campo19_dados_substituido: {
+              masp: parsedSubObj.masp,
+              adm: parsedSubObj.adm,
+              nome: parsedSubObj.nome,
+              motivo_afastamento: parsedSubObj.motivo_afastamento
+            }
+          } : {})
         });
       }
     }
@@ -1158,7 +1539,7 @@ export function extractPdfData(parsedText: string) {
     responsavel_nome: extractedRespNome,
     responsavel_masp: extractedRespMasp,
     data_responsavel: extractedDataResp,
-    taxacao: extractTaxacaoFromText(parsedText),
+    taxacao: extractTaxacaoFromText(sanitizedParsedText),
     servidores: sortServidores(dynamicServidores, { mes_referencia: extractedMes })
   };
 }

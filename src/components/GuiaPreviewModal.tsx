@@ -2,6 +2,7 @@ import { X, Shield, CheckCircle2, Clock, Check, Cloud, Mail, Send, ExternalLink,
 import { useState, Fragment, useEffect } from "react";
 import { sortServidores } from "../utils/sortServidores";
 import { formatarInformacoesAdicionaisPorTipo, buildGroupedServerRows, formatDateBR, resolveCargoSimbolo } from "./GuiaDeQiDocument";
+import { sanitizeCampo05ClientText } from "../utils/campo05Sanitizer";
 
 interface HistoricoAfastamento {
   id: string;
@@ -96,13 +97,7 @@ async function generateSha256(dataString: string): Promise<string> {
 }
 
 const cleanInformacoes = (txt?: string): string => {
-  if (!txt) return "";
-  return txt
-    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]\n", "")
-    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]", "")
-    .replace(/\bTURNO\s*(\d+)\s*(?:horas?|h)\b/gi, "TURNO $1")
-    .replace(/\bTURNO\s*(\d+)\s*Horas\b/g, "TURNO $1")
-    .trim();
+  return sanitizeCampo05ClientText(txt);
 };
 
 export function GuiaPreviewModal({

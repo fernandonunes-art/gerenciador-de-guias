@@ -107,13 +107,58 @@ export function getPeriodStartDateTimestamp(srv: any, docContext?: any): number 
   return Infinity;
 }
 
+function sanitizeCampo05InfoString(rawInfo: string): string {
+  if (!rawInfo) return "";
+  let cleaned = String(rawInfo)
+    .replace(/\r\n?/g, "\n")
+    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]\n", "")
+    .replace("[DADO NÃO VALIDADO PELO LLM - CAMADA DE CONTINGÊNCIA ATIVA]", "")
+    .replace(
+      /\(\s*(PROCESSAD[OA]|DEVOLVID[OA]|MANUAL)\s*[|lI1\]\}]+(?=\s|$|[A-ZÀ-Ÿ0-9])/gi,
+      (_m, s) => `(${String(s).toUpperCase()})\n`
+    )
+    .replace(
+      /\(\s*(PROCESSAD[OA]|DEVOLVID[OA]|MANUAL)\s*(?=\n|$)/gi,
+      (_m, s) => `(${String(s).toUpperCase()})`
+    )
+    .replace(/\)\s*\(/g, ")\n(")
+    .replace(
+      /\(\s*(PROCESSAD[OA]|DEVOLVID[OA]|MANUAL)\s*\)\s*(?=(?:QI\s+DE\b|Dispensa\s+em\b|MASP\b|EM\s+SUBST|NAT\.?\s*\d))/gi,
+      (_m, s) => `(${String(s).toUpperCase()})\n`
+    )
+    .replace(
+      /([^\n])\s+(?=(?:QI\s+DE\s+(?:CONTRATA[ÇC][ÃA]O|DISPENSA)|Dispensa\s+em\s+\d{2}\/\d{2}\/\d{4}|EM\s+SUBST\.?\s+MASP\b))/gi,
+      "$1\n"
+    )
+    .replace(/\(\s*(PROCESSAD[OA])\s*\)/gi, (_m, s) => `(${String(s).toUpperCase()})`)
+    .replace(/\bTURNO\s*(\d+)\s*(?:horas?|h)\b/gi, "TURNO $1");
+
+  const lines = cleaned.split("\n").map(l => l.trim()).filter(Boolean);
+  const kept: string[] = [];
+  let sawHeader = false;
+  for (const line of lines) {
+    const u = line.toUpperCase();
+    const isHeader =
+      /^QI\s+DE\s+(?:CONTRATA[ÇC][ÃA]O|CONTRATACAO|DISPENSA)\b/.test(u) ||
+      /^DISPENSA\s+EM\s+\d{2}\/\d{2}\/\d{4}\b/.test(u);
+    if (isHeader) {
+      if (sawHeader) break;
+      sawHeader = true;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
+}
+
 export function normalizeDispensaInformacoesItem(srv: any): any {
   if (!srv || typeof srv !== "object") return srv;
-  const rawInfo = String(srv.informacoes || srv.informacoes_adicionais || "");
+  const rawInfo = sanitizeCampo05InfoString(String(srv.informacoes || srv.informacoes_adicionais || ""));
+  const infoLines = rawInfo.split("\n").map(l => l.trim()).filter(Boolean);
+  const firstLineUpper = (infoLines[0] || "").toUpperCase();
   const infoUpper = rawInfo.toUpperCase();
   
   // 1. Determine Motivo Code (Campo 5)
-  let motivoCode = srv.motivo_codigo ?? srv.motivo_qi ?? srv.motivo;
+  const motivoCode = srv.motivo_codigo ?? srv.motivo_qi ?? srv.motivo;
   
   // Check if explicitly marked as error or illegible
   const isCaso1Error = 
@@ -136,16 +181,15 @@ export function normalizeDispensaInformacoesItem(srv: any): any {
   }
 
   const numericMotivo = Number(motivoCode);
+  const isExplicitContratoHeader = /^QI\s+DE\s+CONTRATA[ÇC][ÃA]O\b|^QI\s+DE\s+CONTRATACAO\b/.test(firstLineUpper);
+  const isExplicitDispensaHeader = /^(?:QI\s+DE\s+DISPENSA|DISPENSA\s+EM\b|RESCIS[ÃA]O\b)/.test(firstLineUpper);
 
-  const isExplicitDispensa = (
+  const isExplicitDispensa = !isExplicitContratoHeader && (
     numericMotivo === 2 || 
     srv.is_dispensa === true || 
-    infoUpper.includes("DISPENSA") || 
-    infoUpper.includes("RESCISÃO") || 
-    infoUpper.includes("RESCISAO")
+    isExplicitDispensaHeader ||
+    (!numericMotivo && (firstLineUpper.includes("DISPENSA") || firstLineUpper.includes("RESCISÃO") || firstLineUpper.includes("RESCISAO")))
   );
-
-  const isExplicitContrato = !isExplicitDispensa && (numericMotivo === 1 || numericMotivo === 3);
 
   // CASO 3: Dispensa (Motivo 2)
   if (isExplicitDispensa) {
@@ -194,7 +238,7 @@ export function normalizeDispensaInformacoesItem(srv: any): any {
   let inicio = srv.periodo_inicio || srv.data_inicio || srv.inicio || "";
   let fim = srv.periodo_fim || srv.data_fim || srv.fim || "";
 
-  // Extrair datas de rawInfo se não estiverem preenchidas diretamente no objeto do servidor
+  // Extrair datas da linha de cabeçalho/rawInfo se não estiverem preenchidas diretamente no objeto do servidor
   if (!inicio || !fim) {
     const dateMatches = rawInfo.match(/(\d{2}\/\d{2}\/\d{4})/g);
     if (dateMatches && dateMatches.length >= 2) {
@@ -202,14 +246,15 @@ export function normalizeDispensaInformacoesItem(srv: any): any {
       if (!fim) fim = dateMatches[1];
     } else if (dateMatches && dateMatches.length === 1) {
       if (!inicio) inicio = dateMatches[0];
+      if (!fim) fim = dateMatches[0];
     }
   }
 
-  let group = srv.grupo_codigo || srv.grupo || "";
-  let nature = srv.natureza_codigo || srv.natureza || "";
+  const group = srv.grupo_codigo || srv.grupo || "";
+  const nature = srv.natureza_codigo || srv.natureza || "";
   
   let natSuffix = "";
-  if (group && nature) {
+  if (group && nature && !rawInfo.includes(`NAT. ${group}-${nature}`)) {
     natSuffix = ` - NAT. ${group}-${nature}`;
   }
 
