@@ -1,0 +1,244 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Outfit:wght@400;500;600;700;800&family=Fira+Code:wght@400;500;600&display=swap');
+@import "tailwindcss";
+
+@theme {
+  /* Cores Oficiais do Governo de Minas Gerais / G-Guia.IA */
+  --color-mg-blue: #18375B;
+  --color-mg-blue-hover: #2A527A;
+  --color-mg-blue-light: #EBF3FA;
+  --color-mg-red: #E30613;
+  --color-mg-red-hover: #C00510;
+  --color-mg-red-light: #FDE8E9;
+  
+  --color-mg-bg: #F4F6F9;
+  --color-mg-card: #FFFFFF;
+  --color-mg-border: #E2E8F0;
+  --color-mg-border-subtle: #EDF2F7;
+  
+  --color-mg-text-main: #1A202C;
+  --color-mg-text-muted: #4A5568;
+  --color-mg-text-subtle: #718096;
+
+  /* Estados e Badges de Auditoria */
+  --color-mg-success: #137333;
+  --color-mg-success-bg: #E6F4EA;
+  --color-mg-warning: #B06000;
+  --color-mg-warning-bg: #FEF7E0;
+  --color-mg-danger: #E30613;
+  --color-mg-danger-bg: #FCE8E6;
+
+  /* Fontes do Sistema */
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Outfit", sans-serif;
+  --font-mono: "Fira Code", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html, body {
+    background-color: var(--color-mg-bg);
+    color: var(--color-mg-text-main);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+/* Custom Scrollbars com visual claro e discreto */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+/* Animações Refinadas para o Tema Claro */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes pulseGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(24, 55, 91, 0.15);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(24, 55, 91, 0.08);
+  }
+}
+
+.animate-pulseGlow {
+  animation: pulseGlow 2.5s infinite ease-in-out;
+}
+
+/* Cartões e Containers Institucionais */
+.mg-card {
+  background-color: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  border-radius: 0.75rem;
+  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.05), 0 1px 2px -1px rgba(0, 0, 0, 0.05);
+  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.mg-card:hover {
+  border-color: #CBD5E1;
+  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.07), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
+}
+
+/* Anel de Foco Institucional */
+input:focus, select:focus, textarea:focus {
+  border-color: #18375B !important;
+  box-shadow: 0 0 0 3px rgba(24, 55, 91, 0.15) !important;
+}
+
+/* Otimização de Impressão Oficial para Guias de QI, Ocorrência e Faltas */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm 10mm 12mm 10mm;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    height: auto !important;
+    min-height: auto !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    font-size: 11pt !important;
+    line-height: 1.3 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  #root,
+  div[ref="overlayRef"],
+  div.fixed.inset-0,
+  main,
+  section {
+    position: static !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    z-index: auto !important;
+    display: block !important;
+  }
+
+  body > div:not(#root),
+  #root > div > header,
+  #root > div > footer,
+  #root > div > main > *:not(.printable-document), 
+  header,
+  footer,
+  aside,
+  nav {
+    display: none !important;
+  }
+
+  .fixed.inset-0 {
+    display: block !important;
+    backdrop-filter: none !important;
+    background-color: transparent !important;
+  }
+
+  .overflow-y-auto,
+  .overflow-x-auto,
+  .print\:max-h-none,
+  [class*="max-h-"] {
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  .print\:hidden,
+  .print-hidden,
+  button,
+  .cursor-pointer,
+  input[type="button"],
+  input[type="submit"] {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  .printable-document {
+    border: none !important;
+    box-shadow: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    position: relative !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+
+  .printable-document table,
+  table, 
+  tr, 
+  td, 
+  th {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  thead {
+    display: table-header-group !important;
+  }
+
+  tr {
+    page-break-inside: avoid !important;
+    page-break-after: auto !important;
+  }
+
+  p, span, h1, h2, h3, h4, h5, h6, td, th {
+    color: #000000 !important;
+    text-shadow: none !important;
+  }
+
+  .bg-gray-100,
+  .bg-gray-50,
+  .bg-emerald-50,
+  .bg-blue-50,
+  .bg-amber-50,
+  .bg-rose-50,
+  [class*="bg-emerald-"],
+  [class*="bg-blue-"],
+  [class*="bg-amber-"],
+  [class*="bg-rose-"] {
+    background-color: inherit !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    border-color: #000000 !important;
+  }
+
+  .border {
+    border-color: #000000 !important;
+  }
+}

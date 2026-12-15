@@ -1,0 +1,29 @@
+services:
+  app:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - DATABASE_PATH=/data/database.sqlite
+    secrets:
+      - JWT_SECRET
+      - GEMINI_API_KEY
+    volumes:
+      - sqlite_data:/data
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+
+volumes:
+  sqlite_data:
+
+secrets:
+  JWT_SECRET:
+    file: ./secrets/jwt_secret.txt
+  GEMINI_API_KEY:
+    file: ./secrets/gemini_api_key.txt
