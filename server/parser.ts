@@ -27,6 +27,156 @@ export function sanitizeOcrTextForLlm(text: string): string {
   return cleaned;
 }
 
+const AEC_NATUREZA_CODES = new Set([
+  "11-278", "11-279", "11-287", "11-288", "11-289",
+  "11-378", "11-379", "11-380", "11-387", "11-388", "11-389"
+]);
+
+function isAecNatureza(grupo: string, natureza: string): boolean {
+  const g = String(grupo || "").replace(/^0+/, "").padStart(2, "0");
+  const n = String(natureza || "").replace(/^0+/, "");
+  return AEC_NATUREZA_CODES.has(`${g}-${n}`);
+}
+
+/**
+ * Inspects raster checkbox XObjects in Campo 5 ("1 - Contrato Magistério",
+ * "2 - Dispensa", "3 - Cargo/Função Pública") of a SISAP QI PDF using pdfjs-dist.
+ * Returns one Campo 5 text marker per page (e.g. "[X] 2 - DISPENSA / RESCISÃO").
+ */
+export async function detectCampo5CheckboxMarkersFromPdfBuffer(buffer: Buffer): Promise<string[]> {
+  if (!buffer || buffer.length < 5) return [];
+  try {
+    const pdfjs: any = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const data = new Uint8Array(buffer);
+    const loadingTask = pdfjs.getDocument({ data, verbosity: 0 });
+    const doc = await loadingTask.promise;
+    const markers: string[] = [];
+
+    const revOps: Record<number, string> = {};
+    for (const [k, v] of Object.entries(pdfjs.OPS || {})) {
+      revOps[Number(v)] = k;
+    }
+
+    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+      let pageMarker = "";
+      try {
+        const page = await doc.getPage(pageNum);
+        const textContent = await page.getTextContent();
+        const items = (textContent?.items || []) as Array<{ str?: string; transform?: number[] }>;
+
+        let opt1Pos: { x: number; y: number } | null = null;
+        let opt2Pos: { x: number; y: number } | null = null;
+        let opt3Pos: { x: number; y: number } | null = null;
+
+        for (const it of items) {
+          const s = String(it.str || "").trim();
+          const tr = it.transform;
+          if (!s || !tr || tr.length < 6) continue;
+          const x = tr[4];
+          const y = tr[5];
+          if (/^1\s*[-–]\s*Contrato/i.test(s)) opt1Pos = { x, y };
+          else if (/^2\s*[-–]\s*Dispensa/i.test(s)) opt2Pos = { x, y };
+          else if (/^3\s*[-–]\s*Cargo/i.test(s)) opt3Pos = { x, y };
+        }
+
+        if (opt1Pos || opt2Pos || opt3Pos) {
+          const refY = (opt2Pos || opt1Pos || opt3Pos)!.y;
+          const ops = await page.getOperatorList();
+          let ctm = [1, 0, 0, 1, 0, 0];
+          const stack: number[][] = [];
+          const candidates: Array<{ x: number; y: number; darkPixels: number }> = [];
+
+          for (let i = 0; i < ops.fnArray.length; i++) {
+            const name = revOps[ops.fnArray[i]];
+            const args = ops.argsArray[i];
+            if (name === "save") {
+              stack.push([...ctm]);
+            } else if (name === "restore") {
+              ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+            } else if (name === "transform" && Array.isArray(args) && args.length >= 6) {
+              const [a, b, c, d, e, f] = args;
+              ctm = [
+                ctm[0] * a + ctm[2] * b,
+                ctm[1] * a + ctm[3] * b,
+                ctm[0] * c + ctm[2] * d,
+                ctm[1] * c + ctm[3] * d,
+                ctm[0] * e + ctm[2] * f + ctm[4],
+                ctm[1] * e + ctm[3] * f + ctm[5]
+              ];
+            } else if (
+              (name === "paintImageXObject" || name === "paintInlineImageXObject" || name === "paintImageMaskXObject") &&
+              Math.abs(ctm[5] - refY) <= 20
+            ) {
+              const objId = args?.[0];
+              let darkPixels = 0;
+              try {
+                const imgObj = objId ? page.objs.get(objId) : null;
+                if (imgObj && imgObj.data && imgObj.width && imgObj.height) {
+                  const totalPixels = imgObj.width * imgObj.height;
+                  const channels = Math.max(1, Math.floor(imgObj.data.length / totalPixels));
+                  for (let p = 0; p < totalPixels; p++) {
+                    const base = p * channels;
+                    if (channels >= 4) {
+                      const lum = (imgObj.data[base] + imgObj.data[base + 1] + imgObj.data[base + 2]) / 3;
+                      if (imgObj.data[base + 3] > 128 && lum < 140) darkPixels++;
+                    } else if (channels === 3) {
+                      const lum = (imgObj.data[base] + imgObj.data[base + 1] + imgObj.data[base + 2]) / 3;
+                      if (lum < 140) darkPixels++;
+                    } else {
+                      if (imgObj.data[base] < 140) darkPixels++;
+                    }
+                  }
+                }
+              } catch {
+                // ignore unreadable image object
+              }
+              candidates.push({ x: ctm[4], y: ctm[5], darkPixels });
+            }
+          }
+
+          const findBoxForOption = (opt: { x: number; y: number } | null, nextOptX: number) => {
+            if (!opt) return null;
+            const inBand = candidates
+              .filter(c => c.x > opt.x + 20 && c.x < nextOptX)
+              .sort((a, b) => a.x - b.x);
+            return inBand[0] || null;
+          };
+
+          const b1 = findBoxForOption(opt1Pos, opt2Pos ? opt2Pos.x : 180);
+          const b2 = findBoxForOption(opt2Pos, opt3Pos ? opt3Pos.x : 295);
+          const b3 = findBoxForOption(opt3Pos, 430);
+
+          const boxes = [
+            { code: 1, label: "[X] 1 - CONTRATAÇÃO / DESIGNAÇÃO", box: b1 },
+            { code: 2, label: "[X] 2 - DISPENSA / RESCISÃO", box: b2 },
+            { code: 3, label: "[X] 3 - FUNÇÃO", box: b3 }
+          ].filter(item => item.box !== null) as Array<{ code: number; label: string; box: { x: number; y: number; darkPixels: number } }>;
+
+          if (boxes.length >= 2) {
+            const minDark = Math.min(...boxes.map(b => b.box.darkPixels));
+            const sorted = [...boxes].sort((a, b) => b.box.darkPixels - a.box.darkPixels);
+            if (sorted[0].box.darkPixels >= minDark + 8 && sorted[0].box.darkPixels > sorted[1].box.darkPixels + 5) {
+              pageMarker = sorted[0].label;
+            }
+          }
+        }
+      } catch {
+        // fallback cleanly per page
+      }
+      markers.push(pageMarker);
+    }
+
+    try {
+      await doc.destroy();
+    } catch {
+      // ignore
+    }
+    return markers;
+  } catch {
+    return [];
+  }
+}
+
 export function validateAndAssertLiteral(cleanRegexObj: any, geminiObj: any): boolean {
   if (!geminiObj || typeof geminiObj !== "object") return false;
   if (!Array.isArray(geminiObj.servidores)) return false;
@@ -904,6 +1054,7 @@ export function extractPdfData(parsedText: string) {
     }
 
     const pages = sanitizedParsedText.split(/(?=SECRETARIA DE ESTADO DE EDUCAÇÃO|Quadro\s+Informativo|QUADRO\s+INFORMATIVO)/i);
+    let carriedTaxacao = "";
 
     for (const pageText of pages) {
       if (!pageText.trim()) continue;
@@ -911,9 +1062,18 @@ export function extractPdfData(parsedText: string) {
       const detectedServers = extractServersFromPageLines(lines);
       const campo05Blocks = extrairBlocosCampo05(pageText);
 
+      if (detectedServers.length === 0) {
+        const chunkHasTax = lines.some(l => /taxa[çc][aã]o\s*:/i.test(l));
+        if (chunkHasTax) {
+          carriedTaxacao = extractTaxacaoFromLines(lines);
+        }
+        continue;
+      }
+
       // Multi-server / Multi-Campo05-block 1:1 alignment path
       if (detectedServers.length > 1 || (detectedServers.length >= 1 && campo05Blocks.length > 1)) {
-        const canonicalTaxacao = extractTaxacaoFromLines(lines);
+        const chunkHasTax = lines.some(l => /taxa[çc][aã]o\s*:/i.test(l));
+        const canonicalTaxacao = chunkHasTax ? extractTaxacaoFromLines(lines) : (carriedTaxacao || extractTaxacaoFromLines(lines));
         const pageTaxacao = canonicalTaxacao.replace(/^Taxação:\s*/i, "");
 
         for (let idx = 0; idx < detectedServers.length; idx++) {
@@ -1211,20 +1371,256 @@ export function extractPdfData(parsedText: string) {
       }
 
       if (detectedMotivoCode === null) {
-        detectedMotivoCode = 1;
-        isDispensa = false;
+        // Structural detection from Campo 16/17 rows will follow if no explicit [X] text marker exists
+      }
+
+      const cargaLines: string[] = [];
+      const extractedLinhasAtribuicao: any[] = [];
+      let startDate = singleBlock?.periodo_inicio || "";
+      let endDate = singleBlock?.periodo_fim || "";
+      let primaryGrupo = singleBlock?.grupo_codigo || "";
+      let primaryNatureza = singleBlock?.natureza_codigo || "";
+
+      let hasTwoDateCampo17 = false;
+      let hasSingleDateCampo17 = false;
+      let singleRowDate = "";
+      let singleRowGrupo = "";
+      let singleRowNatureza = "";
+
+      const isNoiseFooterOrHeaderLine = (l: string) => {
+        const u = l.toUpperCase();
+        return (
+          u.includes("IMPRESSO EM") ||
+          u.includes("LOCAL DATA DE GERAÇÃO") ||
+          u.includes("LOCAL DATA DE GERACAO") ||
+          u.includes("VALIDADO PELO") ||
+          u.includes("ASSINATURA") ||
+          u.includes("VISTO DO SETOR") ||
+          u.includes("PÁGINA") ||
+          u.includes("PAGINA")
+        );
+      };
+
+      const parseRemainderFields = (remainder: string[], group: string, nature: string) => {
+        let tipo = "30";
+        let nivel = "03";
+        let modal = "01";
+        let materia = "Regência de Turma";
+        let aulas = 15;
+        let turno = "15";
+        const sigla = isAecNatureza(group, nature) ? "AEC" : "RB";
+        let formattedLine = "";
+
+        if (remainder.length >= 6) {
+          tipo = remainder[0];
+          nivel = remainder[1];
+          modal = remainder[2];
+          materia = remainder[3];
+          aulas = Number(remainder[4]) || 15;
+          turno = remainder[5].replace(/\s*(horas?|h)\b/gi, "").trim();
+          formattedLine = `NAT. ${group}-${nature} – TIPO ${tipo} – NÍVEL ${nivel} – MODAL ${modal} – ${materia} – ${sigla} ${aulas} – TURNO ${turno}`;
+        } else if (remainder.length >= 4) {
+          tipo = remainder[0];
+          nivel = remainder[1];
+          aulas = Number(remainder[2]) || 15;
+          turno = remainder[3].replace(/\s*(horas?|h)\b/gi, "").trim();
+          formattedLine = `NAT. ${group}-${nature} – TIPO ${tipo} – NÍVEL ${nivel} – ${sigla} ${aulas} – TURNO ${turno}`;
+        }
+
+        const aulasRegencia = sigla === "RB" ? aulas : 0;
+        const aulasAec = sigla === "AEC" ? aulas : 0;
+
+        return {
+          tipo,
+          nivel,
+          modal,
+          materia,
+          aulas,
+          aulas_regencia: aulasRegencia,
+          rb_aulas: aulasRegencia,
+          aulas_aec: aulasAec,
+          turno,
+          turno_codigo: turno,
+          formattedLine
+        };
+      };
+
+      for (const line of lines) {
+        if (isNoiseFooterOrHeaderLine(line)) continue;
+
+        const mTwoDates = line.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{2}\/\d{2}\/\d{4})\s+(\d{2}\/\d{2}\/\d{4})\s+(.+)/);
+        const mSingleDate = !mTwoDates
+          ? line.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{2}\/\d{2}\/\d{4})(?:\s+(?!\d{2}\/\d{2}\/\d{4})([^\n:]+))?$/)
+          : null;
+        const hasNatOrTipo = line.includes("NAT.") || line.includes("TIPO") || line.includes("NÍVEL") || line.includes("NIVEL");
+
+        if (mTwoDates) {
+          hasTwoDateCampo17 = true;
+          const group = mTwoDates[1];
+          const nature = mTwoDates[2];
+          const start = mTwoDates[3];
+          const end = mTwoDates[4];
+          const remainder = mTwoDates[5].trim().split(/\s+/);
+
+          if (!startDate) startDate = start;
+          if (!endDate) endDate = end;
+          if (!primaryGrupo) primaryGrupo = group;
+          if (!primaryNatureza) primaryNatureza = nature;
+
+          const ch = parseRemainderFields(remainder, group, nature);
+          if (ch.formattedLine) cargaLines.push(ch.formattedLine);
+
+          extractedLinhasAtribuicao.push({
+            linha_index: extractedLinhasAtribuicao.length + 1,
+            grupo_codigo: group,
+            natureza_codigo: nature,
+            data_inicio: start,
+            data_termino: end,
+            campo16_grupo_natureza: { grupo_codigo: group, natureza_codigo: nature },
+            campo17_periodo: { data_inicio: start, data_termino: end },
+            campo18_carga_horaria: {
+              tipo: ch.tipo,
+              nivel: ch.nivel,
+              modalidade: ch.modal,
+              materia: ch.materia,
+              aulas: ch.aulas,
+              aulas_regencia: ch.aulas_regencia,
+              rb_aulas: ch.rb_aulas,
+              aulas_aec: ch.aulas_aec,
+              turno: ch.turno,
+              turno_codigo: ch.turno_codigo
+            }
+          });
+        } else if (mSingleDate) {
+          hasSingleDateCampo17 = true;
+          const group = mSingleDate[1];
+          const nature = mSingleDate[2];
+          const start = mSingleDate[3];
+          const remainder = (mSingleDate[4] || "").trim().split(/\s+/).filter(Boolean);
+
+          if (!singleRowDate) singleRowDate = start;
+          if (!singleRowGrupo) singleRowGrupo = group;
+          if (!singleRowNatureza) singleRowNatureza = nature;
+          if (!startDate) startDate = start;
+          if (!primaryGrupo) primaryGrupo = group;
+          if (!primaryNatureza) primaryNatureza = nature;
+
+          const ch = parseRemainderFields(remainder, group, nature);
+          if (ch.formattedLine) cargaLines.push(ch.formattedLine);
+
+          extractedLinhasAtribuicao.push({
+            linha_index: extractedLinhasAtribuicao.length + 1,
+            grupo_codigo: group,
+            natureza_codigo: nature,
+            data_inicio: start,
+            data_termino: "",
+            campo16_grupo_natureza: { grupo_codigo: group, natureza_codigo: nature },
+            campo17_periodo: { data_inicio: start, data_termino: "" },
+            campo18_carga_horaria: {
+              tipo: ch.tipo,
+              nivel: ch.nivel,
+              modalidade: ch.modal,
+              materia: ch.materia,
+              aulas: ch.aulas,
+              aulas_regencia: ch.aulas_regencia,
+              rb_aulas: ch.rb_aulas,
+              aulas_aec: ch.aulas_aec,
+              turno: ch.turno,
+              turno_codigo: ch.turno_codigo
+            }
+          });
+        } else if (hasNatOrTipo) {
+          const natMatch = line.match(/(?:NAT\.?|NATUREZA|GRUPO)?\s*(\d{1,3})[-–\s]+(\d{1,3})/i);
+          const datesMatch = line.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)?\s*(\d{2}\/\d{2}\/\d{4})?/);
+          const tipoMatch = line.match(/TIPO\s*(\d+)/i);
+          const nivelMatch = line.match(/(?:NÍVEL|NIVEL)\s*(\d+)/i);
+          const modalMatch = line.match(/MODAL(?:IDADE)?\s*(\d+)/i);
+          const turnoMatch = line.match(/\bTURNO\s*(\d+)\b/i);
+          const rbMatch = line.match(/\bRB\s*(\d+)\b/i);
+          const aecMatch = line.match(/\bAEC\s*(\d+)\b/i);
+          const aulasMatch = line.match(/\bAULAS?\s*(\d+)\b/i);
+
+          let disciplina = "";
+          const mDisc = line.match(/(?:\d{5}\s+|MATÉRIA\s+|MATERIA\s+)([A-ZÂÃÇÉÍÓÚ\s\-]+?)(?=\s*–|\s*-|\s*RB|\s*AEC|\s*TURNO|\s*TIPO|$)/i);
+          if (mDisc) disciplina = mDisc[1].trim();
+
+          const grp = natMatch ? natMatch[1] : (primaryGrupo || grupoDispensa || "10");
+          const nat = natMatch ? natMatch[2] : (primaryNatureza || naturezaDispensa || "102");
+          const st = datesMatch ? datesMatch[1] : (startDate || "");
+          const en = datesMatch ? (datesMatch[2] || datesMatch[1]) : (endDate || "");
+
+          if (st && !startDate) startDate = st;
+          if (en && !endDate) endDate = en;
+          if (!primaryGrupo) primaryGrupo = grp;
+          if (!primaryNatureza) primaryNatureza = nat;
+
+          const tp = tipoMatch ? tipoMatch[1] : "30";
+          const nv = nivelMatch ? nivelMatch[1] : "03";
+          const md = modalMatch ? modalMatch[1] : "-";
+          const mat = disciplina || "Regência de Turma";
+          const aulasRegencia = rbMatch ? Number(rbMatch[1]) : (aulasMatch && !aecMatch ? Number(aulasMatch[1]) : 15);
+          const aulasAec = aecMatch ? Number(aecMatch[1]) : 0;
+          const als = aulasRegencia + aulasAec;
+          const trn = turnoMatch ? turnoMatch[1] : "15";
+
+          let cleanLine = line.trim().replace(/\bTURNO\s*(\d+)\s*(?:horas?|h)\b/gi, "TURNO $1");
+          if (isAecNatureza(grp, nat)) {
+            cleanLine = cleanLine.replace(/\bRB\b/gi, "AEC");
+          }
+          cargaLines.push(cleanLine);
+          extractedLinhasAtribuicao.push({
+            linha_index: extractedLinhasAtribuicao.length + 1,
+            grupo_codigo: grp,
+            natureza_codigo: nat,
+            data_inicio: st,
+            data_termino: en,
+            campo16_grupo_natureza: { grupo_codigo: grp, natureza_codigo: nat },
+            campo17_periodo: { data_inicio: st, data_termino: en },
+            campo18_carga_horaria: {
+              tipo: tp,
+              nivel: nv,
+              modalidade: md,
+              materia: mat,
+              aulas: als,
+              aulas_regencia: aulasRegencia,
+              rb_aulas: aulasRegencia,
+              aulas_aec: aulasAec,
+              turno: trn,
+              turno_codigo: trn
+            }
+          });
+        }
+      }
+
+      // Finalize Motivo (Campo 5) when no explicit text [X] marker was present:
+      // In SISAP PDFs, Dispensa rows have Campo 17 Término blank (only Início date) and/or Grupo 10,
+      // whereas Contratação rows carry both Início and Término dates.
+      if (detectedMotivoCode === null) {
+        if ((hasSingleDateCampo17 && !hasTwoDateCampo17) || (primaryGrupo === "10" && !hasTwoDateCampo17)) {
+          detectedMotivoCode = 2;
+        } else {
+          detectedMotivoCode = 1;
+        }
       }
 
       isDispensa = detectedMotivoCode === 2;
 
       if (isDispensa) {
-        if (singleBlock?.periodo_inicio) {
+        if (singleRowDate) {
+          singleDateDispensa = singleRowDate;
+          grupoDispensa = singleRowGrupo || primaryGrupo || grupoDispensa;
+          naturezaDispensa = singleRowNatureza || primaryNatureza || naturezaDispensa;
+        } else if (singleBlock?.periodo_inicio) {
           singleDateDispensa = singleBlock.periodo_inicio;
-          grupoDispensa = singleBlock.grupo_codigo || grupoDispensa;
-          naturezaDispensa = singleBlock.natureza_codigo || naturezaDispensa;
+          grupoDispensa = singleBlock.grupo_codigo || primaryGrupo || grupoDispensa;
+          naturezaDispensa = singleBlock.natureza_codigo || primaryNatureza || naturezaDispensa;
+        } else if (startDate) {
+          singleDateDispensa = startDate;
+          if (primaryGrupo) grupoDispensa = primaryGrupo;
+          if (primaryNatureza) naturezaDispensa = primaryNatureza;
         }
-        let foundCampo17Date = Boolean(singleDateDispensa);
 
+        let foundCampo17Date = Boolean(singleDateDispensa);
         if (!foundCampo17Date) {
           for (let i = 0; i < lines.length; i++) {
             const uLine = lines[i].toUpperCase();
@@ -1234,6 +1630,7 @@ export function extractPdfData(parsedText: string) {
               uLine.includes("PERÍODO") || uLine.includes("PERIODO")
             ) {
               for (let j = i; j < Math.min(lines.length, i + 4); j++) {
+                if (isNoiseFooterOrHeaderLine(lines[j])) continue;
                 const dtMatches = lines[j].match(/\b(\d{2}\/\d{2}\/\d{4})\b/g);
                 if (dtMatches && dtMatches.length > 0) {
                   singleDateDispensa = dtMatches[0];
@@ -1246,15 +1643,17 @@ export function extractPdfData(parsedText: string) {
           }
         }
 
-        for (let i = 0; i < lines.length; i++) {
-          const uLine = lines[i].toUpperCase();
-          if (uLine.includes("CAMPO 16") || uLine.includes("16 -") || uLine.includes("16.") || uLine.includes("GRUPO") || uLine.includes("NATUREZA")) {
-            for (let j = i; j < Math.min(lines.length, i + 3); j++) {
-              const natMatch = lines[j].match(/(?:NAT\.?|NATUREZA|GRUPO)?\s*(\d{1,3})[-–\s]+(\d{1,3})/i);
-              if (natMatch) {
-                grupoDispensa = natMatch[1];
-                naturezaDispensa = natMatch[2];
-                break;
+        if (!singleRowGrupo) {
+          for (let i = 0; i < lines.length; i++) {
+            const uLine = lines[i].toUpperCase();
+            if (uLine.includes("CAMPO 16") || uLine.includes("16 -") || uLine.includes("16.") || uLine.includes("GRUPO") || uLine.includes("NATUREZA")) {
+              for (let j = i; j < Math.min(lines.length, i + 3); j++) {
+                const natMatch = lines[j].match(/(?:NAT\.?|NATUREZA|GRUPO)?\s*(\d{1,3})[-–\s]+(\d{1,3})/i);
+                if (natMatch) {
+                  grupoDispensa = natMatch[1];
+                  naturezaDispensa = natMatch[2];
+                  break;
+                }
               }
             }
           }
@@ -1263,6 +1662,7 @@ export function extractPdfData(parsedText: string) {
         if (!foundCampo17Date) {
           const allDates: string[] = [];
           for (const line of lines) {
+            if (isNoiseFooterOrHeaderLine(line)) continue;
             const dtMatches = line.match(/\b(\d{2}\/\d{2}\/\d{4})\b/g);
             if (dtMatches) allDates.push(...dtMatches);
           }
@@ -1270,111 +1670,15 @@ export function extractPdfData(parsedText: string) {
             singleDateDispensa = allDates[0];
           }
         }
+        endDate = "";
+      } else {
+        if (primaryGrupo) grupoDispensa = primaryGrupo;
+        if (primaryNatureza) naturezaDispensa = primaryNatureza;
       }
 
-      const cargaLines: string[] = [];
-      const extractedLinhasAtribuicao: any[] = [];
-      let startDate = singleBlock?.periodo_inicio || "";
-      let endDate = singleBlock?.periodo_fim || "";
-
-      for (const line of lines) {
-        const m1 = line.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{2}\/\d{2}\/\d{4})\s+(\d{2}\/\d{2}\/\d{4})\s+(.+)/);
-        const hasNatOrTipo = line.includes("NAT.") || line.includes("TIPO") || line.includes("NÍVEL") || line.includes("NIVEL");
-
-        if (m1) {
-          const group = m1[1];
-          const nature = m1[2];
-          const start = m1[3];
-          const end = m1[4];
-          const remainder = m1[5].split(/\s+/);
-
-          if (!startDate) startDate = start;
-          if (!endDate) endDate = end;
-
-          if (isDispensa) {
-            grupoDispensa = group;
-            naturezaDispensa = nature;
-            singleDateDispensa = end || start;
-          }
-
-          let tipo = "30";
-          let nivel = "03";
-          let modal = "01";
-          let materia = "Regência de Turma";
-          let aulas = 15;
-          let turno = "15";
-
-          if (remainder.length >= 6) {
-            tipo = remainder[0];
-            nivel = remainder[1];
-            modal = remainder[2];
-            materia = remainder[3];
-            aulas = Number(remainder[4]) || 15;
-            turno = remainder[5].replace(/\s*(horas?|h)\b/gi, "").trim();
-            cargaLines.push(`NAT. ${group}-${nature} – TIPO ${tipo} – NÍVEL ${nivel} – MODAL ${modal} – ${materia} – RB ${aulas} – TURNO ${turno}`);
-          } else if (remainder.length >= 4) {
-            tipo = remainder[0];
-            nivel = remainder[1];
-            aulas = Number(remainder[2]) || 15;
-            turno = remainder[3].replace(/\s*(horas?|h)\b/gi, "").trim();
-            cargaLines.push(`NAT. ${group}-${nature} – TIPO ${tipo} – NÍVEL ${nivel} – RB ${aulas} – TURNO ${turno}`);
-          }
-
-          extractedLinhasAtribuicao.push({
-            linha_index: extractedLinhasAtribuicao.length + 1,
-            grupo_codigo: group,
-            natureza_codigo: nature,
-            data_inicio: start,
-            data_termino: end,
-            campo16_grupo_natureza: { grupo_codigo: group, natureza_codigo: nature },
-            campo17_periodo: { data_inicio: start, data_termino: end },
-            campo18_carga_horaria: { tipo, nivel, modalidade: modal, materia, aulas, turno }
-          });
-        } else if (hasNatOrTipo) {
-          const natMatch = line.match(/(?:NAT\.?|NATUREZA|GRUPO)?\s*(\d{1,3})[-–\s]+(\d{1,3})/i);
-          const datesMatch = line.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)?\s*(\d{2}\/\d{2}\/\d{4})?/);
-          const tipoMatch = line.match(/TIPO\s*(\d+)/i);
-          const nivelMatch = line.match(/(?:NÍVEL|NIVEL)\s*(\d+)/i);
-          const modalMatch = line.match(/MODAL(?:IDADE)?\s*(\d+)/i);
-          const turnoMatch = line.match(/TURNO\s*(\d+)/i);
-          const rbMatch = line.match(/(?:RB|AEC|AULAS?)\s*(\d+)/i);
-
-          let disciplina = "";
-          const mDisc = line.match(/(?:\d{5}\s+|MATÉRIA\s+|MATERIA\s+)([A-ZÂÃÇÉÍÓÚ\s\-]+?)(?=\s*–|\s*-|\s*RB|\s*AEC|\s*TURNO|\s*TIPO|$)/i);
-          if (mDisc) disciplina = mDisc[1].trim();
-
-          const grp = natMatch ? natMatch[1] : (grupoDispensa || "10");
-          const nat = natMatch ? natMatch[2] : (naturezaDispensa || "102");
-          const st = datesMatch ? datesMatch[1] : (startDate || "");
-          const en = datesMatch ? (datesMatch[2] || datesMatch[1]) : (endDate || "");
-
-          if (st && !startDate) startDate = st;
-          if (en && !endDate) endDate = en;
-
-          const tp = tipoMatch ? tipoMatch[1] : "30";
-          const nv = nivelMatch ? nivelMatch[1] : "03";
-          const md = modalMatch ? modalMatch[1] : "-";
-          const mat = disciplina || "Regência de Turma";
-          const als = rbMatch ? Number(rbMatch[1]) : 15;
-          const trn = turnoMatch ? turnoMatch[1] : "15";
-
-          const cleanLine = line.trim().replace(/\bTURNO\s*(\d+)\s*(?:horas?|h)\b/gi, "TURNO $1");
-          cargaLines.push(cleanLine);
-          extractedLinhasAtribuicao.push({
-            linha_index: extractedLinhasAtribuicao.length + 1,
-            grupo_codigo: grp,
-            natureza_codigo: nat,
-            data_inicio: st,
-            data_termino: en,
-            campo16_grupo_natureza: { grupo_codigo: grp, natureza_codigo: nat },
-            campo17_periodo: { data_inicio: st, data_termino: en },
-            campo18_carga_horaria: { tipo: tp, nivel: nv, modalidade: md, materia: mat, aulas: als, turno: trn }
-          });
-        }
-      }
-
-      if (!startDate || !endDate) {
+      if (!isDispensa && (!startDate || !endDate)) {
         for (const line of lines) {
+          if (isNoiseFooterOrHeaderLine(line)) continue;
           const matchRange = line.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/);
           if (matchRange) {
             if (!startDate) startDate = matchRange[1];
@@ -1384,9 +1688,10 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      if (!startDate || !endDate) {
+      if (!isDispensa && (!startDate || !endDate)) {
         const foundDates: string[] = [];
         for (const line of lines) {
+          if (isNoiseFooterOrHeaderLine(line)) continue;
           const dts = line.match(/\b(\d{2}\/\d{2}\/\d{4})\b/g);
           if (dts) foundDates.push(...dts);
         }
@@ -1451,7 +1756,8 @@ export function extractPdfData(parsedText: string) {
         }
       }
 
-      const canonicalTaxacao = extractTaxacaoFromLines(lines);
+      const chunkHasTaxacao = lines.some(l => /taxa[çc][aã]o\s*:/i.test(l));
+      const canonicalTaxacao = chunkHasTaxacao ? extractTaxacaoFromLines(lines) : (carriedTaxacao || extractTaxacaoFromLines(lines));
       let taxacao = singleBlock?.taxacao || canonicalTaxacao.replace(/^Taxação:\s*/i, "");
 
       if (sNome && sMasp) {
@@ -1472,23 +1778,6 @@ export function extractPdfData(parsedText: string) {
         }
 
         let informacoesText = sanitizeCampo05Informacoes(infoLines.join("\n"));
-        const targetCodes = [
-          "11-287", "11-288", "11-387", "11-388",
-          "11-278", "11-378", "11-279", "11-379",
-          "11-289", "11-389", "11-380"
-        ];
-        const hasTargetCode = targetCodes.some(code => {
-          const rawCode = code.replace("-", "");
-          const slashCode = code.replace("-", "/");
-          const spaceCode = code.replace("-", " ");
-          return informacoesText.includes(code) ||
-            informacoesText.includes(rawCode) ||
-            informacoesText.includes(slashCode) ||
-            informacoesText.includes(spaceCode);
-        });
-        if (hasTargetCode) {
-          informacoesText = informacoesText.replace(/\bRB\b/gi, "AEC");
-        }
 
         let finalCargoSimbolo = (sCargo || "").trim();
         const isKnownCareerCheck = (c: string) => /^(PEBD|PEBS|PEBI|PEB|ASBD|ASB|ASBI|ATBD|ATB|ATBI|EEBD|EEB|EEBI|AEBD|AEB|TDE|ANE|SEB)(?:[-–]?[0-9I]+[A-Z]*)?$/i.test(c.trim());

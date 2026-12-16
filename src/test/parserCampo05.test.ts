@@ -245,6 +245,90 @@ EM SUBST. MASP 1231216-1, ADM 02 - ADRIANA DO CARMO DE SOUZA
     passed++;
   }
 
+  // 10. Real SISAP PDF text without textual [X] (Dispensa single-date Grupo 10 vs Contratação 2-date mixed RB/AEC)
+  {
+    const silvanaDispensaPdfText = `
+52104822-3213b7d5 | Impresso em: 16/12/2026 13:24:13
+Taxação: Processado
+SECRETARIA DE ESTADO DE EDUCAÇÃO DE MINAS GERAIS QUADRO INFORMATIVO - CARGO / FUNÇÃO PÚBLICA
+1330 5097012 EE EMÍLIA ESTEVES MARQUES
+5 Motivo 6 Situação
+1 - Contrato Magistério 2 - Dispensa 3 - Cargo/Função Pública 1 - Inclusão 2 - Alteração 3 - Retificação
+7 Nome do Servidor 8 MASP / DV 9 Nº Admissão
+SILVANA CARVALHO DA SILVA 15080393 02
+12 Dados Cargo
+PEB PEBD I A
+13 Situação de Exercício
+9
+16 Grupo Natureza 17 Período 18 Carga Horária
+10 103 05/10/2026 1 4 2 20000 10 11
+07/10/2026 09:04:05 MARIA CELIA MARINHO DORNELAS CARVALHO 522960 / 4
+Validado pelo Diretor da Escola em 07/10/2026 09:04:49
+`;
+    const silvanaRes = extractPdfData(silvanaDispensaPdfText);
+    assert.equal(silvanaRes.servidores.length, 1);
+    assert.equal(silvanaRes.servidores[0].motivo_codigo, 2);
+    assert.equal(silvanaRes.servidores[0].is_dispensa, true);
+    assert.equal(silvanaRes.servidores[0].periodo_inicio, "05/10/2026");
+    assert.equal(silvanaRes.servidores[0].periodo_fim, "");
+    assert.equal(silvanaRes.servidores[0].grupo_codigo, "10");
+    assert.equal(silvanaRes.servidores[0].natureza_codigo, "103");
+    assert.equal(silvanaRes.servidores[0].informacoes, "Dispensa em 05/10/2026 Nat. (10-103)");
+
+    const davidDispensaPdfText = `
+Taxação: Processado
+SECRETARIA DE ESTADO DE EDUCAÇÃO DE MINAS GERAIS QUADRO INFORMATIVO - CARGO / FUNÇÃO PÚBLICA
+1330 5097012 EE EMÍLIA ESTEVES MARQUES
+5 Motivo 6 Situação
+1 - Contrato Magistério 2 - Dispensa 3 - Cargo/Função Pública 1 - Inclusão 2 - Alteração 3 - Retificação
+DAVID OLIVEIRA MENDES 16703696 01
+PEB PEBD I A
+13 Situação de Exercício
+9
+10 139 01/10/2026 1 4 2 20600 7 11
+10 139 01/10/2026 1 4 4 20600 2 15
+5097012 11488913 JORGE LUIS PEREIRA VALLE 02 27 012 PEB
+14/10/2026 14:38:18 MARIA CELIA MARINHO DORNELAS CARVALHO 522960 / 4
+`;
+    const davidRes = extractPdfData(davidDispensaPdfText);
+    assert.equal(davidRes.servidores.length, 1);
+    assert.equal(davidRes.servidores[0].motivo_codigo, 2);
+    assert.equal(davidRes.servidores[0].is_dispensa, true);
+    assert.equal(davidRes.servidores[0].periodo_inicio, "01/10/2026");
+    assert.equal(davidRes.servidores[0].periodo_fim, "");
+    assert.equal(davidRes.servidores[0].informacoes, "Dispensa em 01/10/2026 Nat. (10-139)");
+
+    const brendaContratoPdfText = `
+Taxação: Processado
+SECRETARIA DE ESTADO DE EDUCAÇÃO DE MINAS GERAIS QUADRO INFORMATIVO - CARGO / FUNÇÃO PÚBLICA
+1330 5097012 EE EMÍLIA ESTEVES MARQUES
+5 Motivo 6 Situação
+1 - Contrato Magistério 2 - Dispensa 3 - Cargo/Função Pública 1 - Inclusão 2 - Alteração 3 - Retificação
+BRENDA GONCALVES FAVA 15689003 02
+PEB PEBD I A
+13 Situação de Exercício
+21
+07 187 24/11/2026 27/11/2026 1 4 3 99901 16 11
+11 380 24/11/2026 27/11/2026 2 4 3 99901 9 11
+`;
+    const brendaRes = extractPdfData(brendaContratoPdfText);
+    assert.equal(brendaRes.servidores.length, 1);
+    assert.equal(brendaRes.servidores[0].motivo_codigo, 1);
+    assert.equal(brendaRes.servidores[0].is_dispensa, false);
+    assert.equal(brendaRes.servidores[0].periodo_inicio, "24/11/2026");
+    assert.equal(brendaRes.servidores[0].periodo_fim, "27/11/2026");
+    assert.ok(brendaRes.servidores[0].informacoes.includes("NAT. 07-187 – TIPO 1 – NÍVEL 4 – MODAL 3 – 99901 – RB 16 – TURNO 11"));
+    assert.ok(brendaRes.servidores[0].informacoes.includes("NAT. 11-380 – TIPO 2 – NÍVEL 4 – MODAL 3 – 99901 – AEC 9 – TURNO 11"));
+
+    const sanitizedBatch = sanitizeGuiaDataCampo05({
+      servidores: [...silvanaRes.servidores, ...davidRes.servidores, ...brendaRes.servidores]
+    });
+    assert.equal(sanitizedBatch.data.servidores[0].motivo_codigo, 2);
+    assert.equal(sanitizedBatch.data.servidores[1].motivo_codigo, 2);
+    assert.equal(sanitizedBatch.data.servidores[2].motivo_codigo, 1);
+    passed++;
+  }
+
   console.log(`✓ Todos os ${passed} cenários de teste do Campo 05 passaram com sucesso!`);
 }
 

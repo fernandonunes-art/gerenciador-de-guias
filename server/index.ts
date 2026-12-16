@@ -36,7 +36,7 @@ import {
   approveDirector 
 } from "./controllers/authController.js";
 
-import { sanitizeOcrTextForLlm, validateAndAssertLiteral, extractPdfData, extractTaxacaoFromText, isTaxacaoBlocked } from "./parser.js";
+import { sanitizeOcrTextForLlm, validateAndAssertLiteral, extractPdfData, extractTaxacaoFromText, isTaxacaoBlocked, detectCampo5CheckboxMarkersFromPdfBuffer } from "./parser.js";
 import { sortServidores, normalizeDispensaInformacoes } from "./sortServidores.js";
 import { atualizarComponentesCurriculares, listarComponentesCurriculares } from "./dbComponentesCurriculares.js";
 import { getUserHierarchyLevel, searchHelpCenter, buildIndexFromDocsFolder } from "./helpCenterService.js";
@@ -183,7 +183,28 @@ async function processPdf(
               data = await parser.getText();
             }
             if (data) {
-              fullParsedText += (data.text || "") + "\n\n";
+              let pageText = data.text || "";
+              try {
+                const campo5Markers = await detectCampo5CheckboxMarkersFromPdfBuffer(dataBuffer);
+                if (campo5Markers.length === 1 && campo5Markers[0]) {
+                  pageText = `${pageText}\n${campo5Markers[0]}\n`;
+                } else if (campo5Markers.length > 1) {
+                  const pageChunks = pageText.split(/(?=(?:SECRETARIA DE ESTADO DE EDUCAÇÃO|Quadro\s+Informativo))/i);
+                  let markerIdx = 0;
+                  pageText = pageChunks
+                    .map((chunk: string) => {
+                      if (/SECRETARIA DE ESTADO DE EDUCAÇÃO|Quadro\s+Informativo/i.test(chunk) && markerIdx < campo5Markers.length) {
+                        const m = campo5Markers[markerIdx++];
+                        return m ? `${chunk}\n${m}\n` : chunk;
+                      }
+                      return chunk;
+                    })
+                    .join("\n");
+                }
+              } catch {
+                // Non-fatal: fallback to structural Campo 16/17 parsing in extractPdfData
+              }
+              fullParsedText += pageText + "\n\n";
               pageCount += (data.numpages || 1);
             }
           }

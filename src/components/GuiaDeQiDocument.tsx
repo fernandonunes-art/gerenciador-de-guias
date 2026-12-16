@@ -1077,10 +1077,11 @@ export function formatarInformacoesAdicionaisPorTipo(servidor: any): string {
     const aulas = ch.aulas || ch.quantidade || 0;
     const turno = ch.turno || "";
 
-    // Regra de Sigla Automatizada (11-378, 11-379, 11-380 -> AEC, demais RB)
+    // Regra de Sigla Automatizada (11-278..289, 11-378..389 -> AEC, demais RB)
+    const aecCodes = new Set(["11-278", "11-279", "11-287", "11-288", "11-289", "11-378", "11-379", "11-380", "11-387", "11-388", "11-389"]);
     const isAEC =
-      natFull === "11-378" || natFull === "11-379" || natFull === "11-380" ||
-      nat === "378" || nat === "379" || nat === "380" ||
+      aecCodes.has(natFull) ||
+      ["278", "279", "287", "288", "289", "378", "379", "380", "387", "388", "389"].includes(nat) ||
       String(componenteBruto).toUpperCase().includes("AEC") ||
       String(componenteExtenso).toUpperCase().includes("AEC");
 
