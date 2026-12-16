@@ -450,29 +450,43 @@ export function parseCampo05InformacoesBlock(blockText: string): Campo05Block {
     taxacao = taxMatch[1].toUpperCase();
   }
 
-  // Classify Motivo 1 vs Motivo 2 strictly from block header
-  if (/^(?:QI\s+DE\s+DISPENSA|DISPENSA\s+EM\b|RESCIS[ÃA]O\b)/i.test(headerUpper)) {
+  // Classify Motivo 1 vs Motivo 2 robustly
+  const sanitizedFull = sanitized.toUpperCase();
+  const hasDispensaKw = /\b(DISPENSA|RESCIS[ÃA]O|RESCISAO|DISPENSADO|DESLIGAMENTO|EXONERA[ÇC][ÃA]O)\b/i.test(sanitizedFull);
+  const hasContrKw = /\b(CONTRATA[ÇC][ÃA]O|CONTRATACAO|DESIGNA[ÇC][ÃA]O|DESIGNACAO)\b/i.test(sanitizedFull);
+  const hasRange = /(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/i.test(sanitizedFull);
+
+  if ((hasDispensaKw && !hasContrKw) || (hasDispensaKw && !hasRange) || /^(?:QI\s+DE\s+DISPENSA|DISPENSA\s+EM\b|RESCIS[ÃA]O\b)/i.test(headerUpper)) {
     motivo_codigo = 2;
     is_dispensa = true;
-    const dtMatch = headerLine.match(/(\d{2}\/\d{2}\/\d{4})/);
+    const dtMatch = sanitized.match(/(\d{2}\/\d{2}\/\d{4})/);
     if (dtMatch) periodo_inicio = dtMatch[1];
-    const natMatch = headerLine.match(/NAT\.?\s*\(?\s*(\d{1,3})\s*[-–\/]\s*(\d{1,3})\s*\)?/i);
+    const natMatch = sanitized.match(/NAT\.?\s*\(?\s*(\d{1,3})\s*[-–\/]\s*(\d{1,3})\s*\)?/i);
     if (natMatch) {
       grupo_codigo = natMatch[1];
       natureza_codigo = natMatch[2];
     }
-  } else if (/^QI\s+DE\s+CONTRATA[ÇC][ÃA]O\b/i.test(headerUpper) || /^QI\s+DE\s+CONTRATACAO\b/i.test(headerUpper)) {
+  } else {
     motivo_codigo = 1;
     is_dispensa = false;
-    const rangeMatch = headerLine.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/);
+    const rangeMatch = sanitized.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/);
     if (rangeMatch) {
       periodo_inicio = rangeMatch[1];
       periodo_fim = rangeMatch[2];
     } else {
-      const singleDt = headerLine.match(/(\d{2}\/\d{2}\/\d{4})/);
-      if (singleDt) {
-        periodo_inicio = singleDt[1];
-        periodo_fim = singleDt[1];
+      for (const l of lines) {
+        const lineRange = l.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:a|A|-|à|À)\s*(\d{2}\/\d{2}\/\d{4})/);
+        if (lineRange) {
+          if (!periodo_inicio) periodo_inicio = lineRange[1];
+          if (!periodo_fim) periodo_fim = lineRange[2];
+        }
+      }
+      if (!periodo_inicio) {
+        const singleDt = sanitized.match(/(\d{2}\/\d{2}\/\d{4})/);
+        if (singleDt) {
+          periodo_inicio = singleDt[1];
+          periodo_fim = singleDt[1];
+        }
       }
     }
   }
@@ -492,8 +506,14 @@ export function parseCampo05InformacoesBlock(blockText: string): Campo05Block {
       const tipoMatch = line.match(/TIPO\s*(\d+)/i);
       const nivelMatch = line.match(/(?:NÍVEL|NIVEL)\s*(\d+)/i);
       const modalMatch = line.match(/MODAL(?:IDADE)?\s*(\d+)/i);
-      const turnoMatch = line.match(/TURNO\s*(\d+)/i);
-      const rbMatch = line.match(/(?:RB|AEC|AULAS?)\s*(\d+)/i);
+      const turnoMatch = line.match(/\bTURNO\s*(\d+)\b/i);
+      const rbMatch = line.match(/\bRB\s*(\d+)\b/i);
+      const aecMatch = line.match(/\bAEC\s*(\d+)\b/i);
+      const aulasMatch = line.match(/\bAULAS?\s*(\d+)\b/i);
+
+      const aulasRegencia = rbMatch ? Number(rbMatch[1]) : (aulasMatch && !aecMatch ? Number(aulasMatch[1]) : 15);
+      const aulasAec = aecMatch ? Number(aecMatch[1]) : 0;
+      const turnoVal = turnoMatch ? turnoMatch[1] : "15";
 
       const grp = natMatch ? natMatch[1] : grupo_codigo;
       const nat = natMatch ? natMatch[2] : natureza_codigo;
@@ -515,8 +535,12 @@ export function parseCampo05InformacoesBlock(blockText: string): Campo05Block {
           nivel: nivelMatch ? nivelMatch[1] : "03",
           modalidade: modalMatch ? modalMatch[1] : "01",
           materia: "Regência de Turma",
-          aulas: rbMatch ? Number(rbMatch[1]) : 15,
-          turno: turnoMatch ? turnoMatch[1] : "15"
+          aulas: aulasRegencia + aulasAec,
+          aulas_regencia: aulasRegencia,
+          rb_aulas: aulasRegencia,
+          aulas_aec: aulasAec,
+          turno: turnoVal,
+          turno_codigo: turnoVal
         }
       });
     }

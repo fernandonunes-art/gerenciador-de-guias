@@ -4,7 +4,8 @@ import {
   sanitizeCampo05Informacoes,
   parseEmSubstLine,
   extrairBlocosCampo05,
-  extractPdfData
+  extractPdfData,
+  parseCampo05InformacoesBlock
 } from "../../server/parser";
 import { normalizeDispensaInformacoesItem } from "../../server/sortServidores";
 import {
@@ -212,6 +213,35 @@ EM SUBST. MASP 1231216-1, ADM 02 - ADRIANA DO CARMO DE SOUZA
     });
     assert.equal(caso1.compliant, false);
     assert.ok(caso1.issues.length > 0);
+    passed++;
+  }
+
+  // 8. Validação de extração do Campo 18 (periodo_fim) e separação de carga horária (RB, AEC, Turno)
+  {
+    const textComCarga = [
+      "QI DE CONTRATAÇÃO DE 01/12/2026 A 31/12/2026 (Processado)",
+      "NAT. 11-378 – TIPO 30 – NÍVEL 03 – MODAL 01 – RB 15 – AEC 2 – TURNO 11"
+    ].join("\n");
+
+    const blocks = extrairBlocosCampo05(textComCarga);
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].periodo_inicio, "01/12/2026");
+    assert.equal(blocks[0].periodo_fim, "31/12/2026");
+    assert.equal(blocks[0].linhas_atribuicao.length, 1);
+    const ch = blocks[0].linhas_atribuicao[0].campo18_carga_horaria;
+    assert.equal(ch.aulas_regencia, 15);
+    assert.equal(ch.aulas_aec, 2);
+    assert.equal(ch.turno, "11");
+    passed++;
+  }
+
+  // 9. Validação robusta de Dispensa sem prefixo estrito (ex: servidores DAVID, RONILDA, SILVANA)
+  {
+    const textDispensaSemPrefixo = "Dispensa em 12/12/2026 Nat. (10-102) (Processado)";
+    const block = parseCampo05InformacoesBlock(textDispensaSemPrefixo);
+    assert.equal(block.motivo_codigo, 2);
+    assert.equal(block.is_dispensa, true);
+    assert.equal(block.periodo_inicio, "12/12/2026");
     passed++;
   }
 
