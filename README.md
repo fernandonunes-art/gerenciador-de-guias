@@ -9,7 +9,7 @@ Plataforma corporativa full-stack desenvolvida para a **Secretaria de Estado de 
 
 O **G-Guia.IA** foi concebido para transformar e padronizar o ciclo de vida de tramitação documental e liquidação de dados funcionais entre as **Escolas Estaduais** e as **Superintendências Regionais de Ensino (SREs)**:
 
-- **Automação de Extração e Validação**: Parsing automatizado de PDFs oficiais (QI do SISAP/SYSAP e relatórios de ocorrências), identificando símbolos de cargos (PEB, ASB, ATB, EEB, AEB), naturezas de atribuição, períodos de vigência e afastamentos.
+- **Automação de Extração e Validação**: Parsing automatizado de PDFs oficiais (QI do SISAP/SYSAP e relatórios de ocorrências), identificando símbolos de cargos (PEB, ASB, ATB, EEB, AEB), naturezas de atribuição, períodos de vigência, afastamentos e marcações gráficas do Campo 05.
 - **Cálculo de Proporcionalidade e Taxação Oficial**: Motor matemático de cálculo de carga horária para magistério e administrativo, aplicando a fórmula oficial de proporcionalidade `(Aulas Mensais ÷ 30) × Dias` e arredondamento oficial de frações ($\ge 0,5$ arredonda para cima, $< 0,5$ trunca).
 - **Assinatura Eletrônica e Não-Repúdio**: Assinatura digital com carimbo temporal, identificação de emissor/diretor e geração de hashes criptográficos SHA-256 com QR Code para conferência de autenticidade.
 - **Integração Google Workspace**: Envio automatizado de notificações e relatórios via Gmail, geração de links e integração com Google Drive/Sheets.
@@ -21,7 +21,7 @@ O **G-Guia.IA** foi concebido para transformar e padronizar o ciclo de vida de t
 
 | Módulo | Descrição Funcional |
 | :--- | :--- |
-| 📄 **Guia de QI (Quadro Informativo)** | Processamento em lote de QIs, conferência de contratações/designações, cálculo de AEC (Adicional de Exigência Curricular) e unificação de relatórios. |
+| 📄 **Guia de QI (Quadro Informativo)** | Processamento em lote de QIs, conferência de contratações/designações e dispensas, cálculo de RB/AEC (Adicional de Exigência Curricular) e unificação de relatórios. |
 | 📅 **Guia de Faltas e Ocorrências** | Lançamento e extração de ocorrências de frequência, atestados médicos, faltas justificadas/injustificadas e deduções de folha. |
 | 📊 **Cockpit de Taxação SRE** | Painel analítico para os taxadores da Regional auditarem os cálculos de magistério, homologarem ou devolverem guias com apontamentos. |
 | 🌐 **Central de Matrizes Curriculares** | Gestão centralizada de matrizes curriculares globais da SEE-MG, grupos de componentes e naturezas funcionais. |
@@ -36,7 +36,7 @@ O **G-Guia.IA** foi concebido para transformar e padronizar o ciclo de vida de t
 
 ```
 ┌────────────────────────────────────────────────────────┐
-│                   CLIENT (React 18 + TS)               │
+│                   CLIENT (React 19 + TS)               │
 │   Tailwind CSS • Lucide Icons • Motion • Recharts      │
 └───────────────────────────┬────────────────────────────┘
                             │ HTTP / REST / JWT
@@ -55,12 +55,13 @@ O **G-Guia.IA** foi concebido para transformar e padronizar o ciclo de vida de t
 ```
 
 ### Tecnologias Empregadas:
-- **Frontend**: React 18, TypeScript, Tailwind CSS, Lucide React, Motion (animações) e Recharts.
+- **Frontend**: React 19 (`19.0.1`), TypeScript, Tailwind CSS v4, Lucide React, Motion (animações), React Router e Recharts.
 - **Backend**: Node.js, Express.js, TypeScript via `tsx` (dev) e `esbuild` (produção).
-- **Processamento de Documentos**: Engine própria de parsing com regex de alta precisão para documentos do SISAP/SEE-MG.
+- **Processamento de Documentos**: Engine própria combinando `pdf-parse`, inspeção gráfica de checkboxes via `pdfjs-dist` e expressões regulares de alta precisão para documentos do SISAP/SEE-MG.
+- **Inteligência Artificial**: Integração opcional com Google Gemini via `@google/genai` (configurada por `GEMINI_API_KEY`).
 - **Banco de Dados Dual-Engine**:
-  - **PostgreSQL**: Ativado automaticamente via variável de ambiente `DATABASE_URL` para ambientes em nuvem.
-  - **SQLite3 Local (better-sqlite3)**: Fallback local de alta performance configurado em modo WAL (`journal_mode=WAL`), com `busy_timeout=5000` e índices otimizados para busca e relatórios.
+  - **PostgreSQL**: Ativado automaticamente via variável de ambiente `DATABASE_URL` (Cloud SQL / Supabase).
+  - **SQLite3 Local (`better-sqlite3`)**: Fallback local de alta performance configurado em modo WAL (`journal_mode=WAL`), com `busy_timeout=5000`, caminho configurável via `DATABASE_PATH` (padrão `./database.sqlite`) e índices otimizados.
 
 ---
 
@@ -68,11 +69,10 @@ O **G-Guia.IA** foi concebido para transformar e padronizar o ciclo de vida de t
 
 | Perfil / Papel | Role Técnico | Escopo de Acesso | Atribuições Principais |
 | :--- | :--- | :--- | :--- |
-| **Super Administrador Global** | `ADMIN` | Global (SEE-MG) | Gestão total de regionais, parâmetros, controle temporal, matrizes e logs de auditoria. |
-| **Administrador Regional (SRE)** | `SRE_ADMIN` | Regional | Gestão de escolas da regional, credenciamento de diretores e taxadores. |
-| **Taxador SRE** | `SRE` | Regional | Cockpit de conferência, validação de regras de magistério, homologação e relatórios. |
-| **Diretor de Escola** | `SCHOOL` (`DIRETOR`) | Unidade Escolar | Validação final, assinatura digital qualificada (SHA-256) e homologação interna. |
-| **Servidor Emissor** | `SCHOOL` (`SERVIDOR`) | Unidade Escolar | Upload de PDFs em lote, digitação manual, revisão de lançamentos e envio à SRE. |
+| **Administrador SRE / Central** | `ADMIN_SRE` | Global (`GLOBAL`) ou Regional | Gestão de regionais, escolas, credenciamento, parâmetros, controle temporal, matrizes, ambiente de treinamento e logs de auditoria. |
+| **Taxador SRE** | `TAXADOR` | Regional | Cockpit de conferência, validação de regras de magistério, homologação/devolução de guias e relatórios regionais. |
+| **Diretor de Escola** | `DIRETOR` | Unidade Escolar | Validação final, assinatura digital qualificada (SHA-256) e homologação interna da unidade. |
+| **Secretário / Servidor Emissor** | `SECRETARIO` | Unidade Escolar | Upload de PDFs em lote, digitação manual, revisão de lançamentos e tramitação para a Diretoria/SRE. |
 
 ---
 
@@ -88,15 +88,34 @@ npm install
 ```
 
 ### 2. Configurar Variáveis de Ambiente
-Crie ou configure o arquivo `.env` com base no `.env.example`:
+Crie o arquivo `.env` com base no `.env.example` (em containers Docker/Compose, `JWT_SECRET` e `GEMINI_API_KEY` também podem ser fornecidos via Docker Secrets em `/run/secrets/`):
 ```env
-# Servidor
+# Servidor e Segurança
 PORT=3000
 NODE_ENV=development
-JWT_SECRET=sua_chave_secreta_jwt_longa_e_segura
+APP_URL="http://localhost:3000"
+JWT_SECRET="sua_chave_secreta_jwt_longa_e_segura"
 
-# Banco de Dados (Opcional - deixe vazio para usar SQLite local)
-DATABASE_URL=postgresql://usuario:senha@host:5432/nome_do_banco
+# Google Gemini API Key (opcional - recursos de reconhecimento inteligente)
+GEMINI_API_KEY=""
+
+# Banco de Dados (deixe DATABASE_URL vazio para usar SQLite local)
+DATABASE_URL=""
+DATABASE_PATH="./database.sqlite"
+
+# Integração Opcional Google Workspace OAuth 2.0 (Drive / Gmail)
+GOOGLE_CLIENT_ID=""
+GOOGLE_CLIENT_SECRET=""
+
+# E-mails Autorizados para Acesso Administrador SRE / Central (separados por vírgula)
+AUTHORIZED_EMAILS="fernando.nunes@educacao.mg.gov.br,ariane.pedrosa@educacao.mg.gov.br,elienay.domingues@educacao.mg.gov.br,vanessa.oliveira@educacao.mg.gov.br"
+
+# Credenciais do Usuário de Teste / Homologação
+TEST_USER="teste.homologacao@educacao.mg.gov.br"
+TEST_PASSWORD=""
+
+# Senha Padrão do Ambiente de Treinamento (opcional)
+TRAINING_DEFAULT_PASSWORD=""
 ```
 
 ### 3. Executar em Desenvolvimento
@@ -105,31 +124,44 @@ npm run dev
 ```
 Acesse a aplicação em `http://localhost:3000`.
 
-### 4. Executar Validação de Tipos e Linter
+### 4. Executar Validação de Tipos, Testes e Build
 ```bash
 npm run lint
-```
-
-### 5. Compilar e Executar em Produção
-```bash
+npm test
 npm run build
 npm start
 ```
 
+Scripts auxiliares disponíveis no `package.json`:
+- `npm run db:migrate`: Executa migrações no PostgreSQL (`server/migrate.ts`).
+- `npm run db:seed`: Popula dados iniciais no PostgreSQL (`server/seed.ts`).
+
 ---
 
-## 🔑 Contas de Demonstração e Homologação
+## 🔑 Contas de Demonstração, Homologação e Treinamento
 
-Para testes nos diferentes níveis hierárquicos:
+### Contas Principais (Seed Local / SQLite e PostgreSQL)
 
-| Perfil | E-mail de Acesso | Senha Provisória |
+| Perfil | Role Técnico | E-mail de Acesso | Senha Padrão |
+| :--- | :--- | :--- | :--- |
+| **Administrador SRE (Global)** | `ADMIN_SRE` | `fernando.nunes@educacao.mg.gov.br` | `superadmin123` |
+| **Administrador SRE (Padrão)** | `ADMIN_SRE` | `admin@educacao.mg.gov.br` | `admin123` |
+| **Ambiente de Teste/QA** | `ADMIN_SRE` | `teste.homologacao@educacao.mg.gov.br` | `QA_sucesso_2026!` *(ou `TEST_PASSWORD`)* |
+| **Administrador Regional SRE** | `ADMIN_SRE` | `sre.carangola@educacao.mg.gov.br` | `sre123` |
+| **Taxador SRE** | `TAXADOR` | `taxador.carangola@educacao.mg.gov.br` | `sre123` |
+| **Diretor Escolar (5097012)** | `DIRETOR` | `diretor.5097012@educacao.mg.gov.br` | `escola123` |
+| **Secretário / Emissor (5097012)** | `SECRETARIO` | `servidor.5097012@educacao.mg.gov.br` | `escola123` |
+
+### Contas do Ambiente de Treinamento (Escola Modelo `9999999`)
+
+Senha padrão: `Treinamento_2026!` *(configurável via `TRAINING_DEFAULT_PASSWORD`)*.
+
+| Perfil | Role Técnico | E-mail de Acesso |
 | :--- | :--- | :--- |
-| **Super Administrador** | `fernando.nunes@educacao.mg.gov.br` | `superadmin123` |
-| **Ambiente de Teste/QA** | `teste.homologacao@educacao.mg.gov.br` | `QA_sucesso_2026!` |
-| **Administrador SRE** | `sre.carangola@educacao.mg.gov.br` | `sre123` |
-| **Taxador SRE** | `taxador.carangola@educacao.mg.gov.br` | `taxador123` |
-| **Diretor Escolar** | `diretor.5097012@educacao.mg.gov.br` | `escola123` |
-| **Servidor Emissor** | `servidor.5097012@educacao.mg.gov.br` | `escola123` |
+| **Administrador SRE Treinamento** | `ADMIN_SRE` | `admin.treinamento@educacao.mg.gov.br` |
+| **Taxador SRE Treinamento** | `TAXADOR` | `taxador.treinamento@educacao.mg.gov.br` |
+| **Diretor Modelo Treinamento** | `DIRETOR` | `diretor.treinamento@educacao.mg.gov.br` |
+| **Secretário Modelo Treinamento** | `SECRETARIO` | `secretario.treinamento@educacao.mg.gov.br` |
 
 ---
 
@@ -137,9 +169,15 @@ Para testes nos diferentes níveis hierárquicos:
 
 A pasta [`/docs`](./docs/README.md) contém os manuais detalhados do sistema:
 - 📘 **[Manual do Sistema](./docs/manual-do-sistema.md)**: Passo a passo de todos os fluxos e telas.
+- 🧭 **[Manual Passo a Passo Operacional](./docs/manual-passo-a-passo-operacional.md)**: Roteiro prático de operação.
+- 🛡️ **[Manual do Administrador Central/SRE](./docs/manual-admin-central-sre.md)**: Gestão regional, matrizes e governança.
+- 📊 **[Manual do Taxador Regional SRE](./docs/manual-taxador-regional-sre.md)**: Conferência, cálculo e homologação de guias.
+- 🏫 **[Manual do Emissor e Diretor Local](./docs/manual-emissor-diretor-local.md)**: Upload, conferência, assinatura e tramitação escolar.
 - 🏗️ **[Arquitetura do Sistema](./docs/arquitetura.md)**: Detalhes de infraestrutura, autenticação e parser.
+- 🔐 **[Perfis e Permissões](./docs/perfis-e-permissoes.md)**: Detalhamento da matriz RBAC e segurança.
 - 📋 **[Catálogo de Regras de Negócio](./docs/regras-de-negocio/regras.md)**: Regras oficiais de taxação e arredondamento da SEE-MG.
 - 🗄️ **[Esquema de Banco de Dados](./docs/banco-de-dados/esquema.md)**: Dicionário de dados, tabelas e chaves estrangeiras.
+- 📝 **[Histórico de Alterações](./docs/historico-de-alteracoes.md)**: Changelog vivo do projeto.
 
 ---
 
